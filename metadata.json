@@ -1,0 +1,6 @@
+{
+  "name": "Quizzedlet",
+  "description": "Dual-backend study studio powered by Gemini 4 and Zero-Touch Ollama with live 3rd-party codebase self-updates and Tauri v2 Windows EXE and Android APK packaging.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

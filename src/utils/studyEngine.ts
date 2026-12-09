@@ -1,0 +1,319 @@
+import type { Flashcard, MasteryRating, QuizQuestion, StudyDeck } from '../types/quizzedlet.ts';
+
+export interface BatchPlan {
+  batchIndex: number;
+  count: number;
+  startNumber: number;
+  endNumber: number;
+}
+
+/**
+ * Splits large quiz/flashcard generations into chunks of 10-15 items
+ * for local 4B models (Gemma 4 E4B / Gemma 3 4B) to prevent JSON schema drift.
+ */
+export function planLocalBatches(totalItems: number, maxBatchSize = 12): BatchPlan[] {
+  const safeTotal = Math.max(0, Math.floor(totalItems));
+  const clampedBatch = Math.min(15, Math.max(10, Math.floor(maxBatchSize)));
+  if (safeTotal === 0) return [];
+
+  const batches: BatchPlan[] = [];
+  let cursor = 1;
+  let index = 0;
+
+  while (cursor <= safeTotal) {
+    const remaining = safeTotal - cursor + 1;
+    const count = Math.min(clampedBatch, remaining);
+    batches.push({
+      batchIndex: index,
+      count,
+      startNumber: cursor,
+      endNumber: cursor + count - 1,
+    });
+    cursor += count;
+    index += 1;
+  }
+
+  return batches;
+}
+
+/**
+ * Applies SM-2 spaced repetition update to a flashcard after user rating.
+ */
+export function applySpacedRepetition(
+  card: Flashcard,
+  rating: MasteryRating,
+  nowIso: string = new Date().toISOString()
+): Flashcard {
+  const qualityMap: Record<MasteryRating, number> = {
+    again: 1,
+    hard: 3,
+    good: 4,
+    easy: 5,
+  };
+  const q = qualityMap[rating];
+
+  let repetitions = card.repetitions;
+  let intervalDays = card.intervalDays;
+  let easeFactor = card.easeFactor;
+
+  if (q < 3) {
+    repetitions = 0;
+    intervalDays = 1;
+  } else {
+    if (repetitions === 0) {
+      intervalDays = 1;
+    } else if (repetitions === 1) {
+      intervalDays = 6;
+    } else {
+      intervalDays = Math.round(intervalDays * easeFactor);
+    }
+    repetitions += 1;
+  }
+
+  if (rating === 'hard') {
+    intervalDays = Math.max(1, Math.round(intervalDays * 0.8));
+  } else if (rating === 'easy') {
+    intervalDays = Math.max(2, Math.round(intervalDays * 1.3));
+  }
+
+  easeFactor = Math.max(
+    1.3,
+    Number((easeFactor + (0.1 - (5 - q) * (0.08 + (5 - q) * 0.02))).toFixed(2))
+  );
+
+  return {
+    ...card,
+    easeFactor,
+    intervalDays,
+    repetitions,
+    lastReviewedAt: nowIso,
+  };
+}
+
+/**
+ * Calculates deck mastery percentage (0-100) based on reviewed repetitions.
+ */
+export function calculateDeckMastery(deck: StudyDeck): {
+  masteredCount: number;
+  totalCards: number;
+  masteryPercent: number;
+} {
+  const totalCards = deck.flashcards.length;
+  if (totalCards === 0) {
+    return { masteredCount: 0, totalCards: 0, masteryPercent: 0 };
+  }
+  const masteredCount = deck.flashcards.filter((c) => c.repetitions >= 2).length;
+  const masteryPercent = Math.round((masteredCount / totalCards) * 100);
+  return { masteredCount, totalCards, masteryPercent };
+}
+
+/**
+ * Lightweight client-side JSON repair & extraction fallback for local Ollama 4B models
+ * that occasionally wrap JSON in markdown fences or leave trailing commas.
+ */
+export function repairAndParseJson<T>(rawText: string): { ok: true; data: T } | { ok: false; error: string } {
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    return { ok: false, error: 'Model returned an empty response.' };
+  }
+
+  // Strip ```json ... ``` fences if present
+  const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  let candidate = fenceMatch ? fenceMatch[1].trim() : trimmed;
+
+  // Locate outermost object or array bounds
+  const firstObj = candidate.indexOf('{');
+  const firstArr = candidate.indexOf('[');
+  let start = -1;
+  let end = -1;
+
+  if (firstObj !== -1 && (firstArr === -1 || firstObj < firstArr)) {
+    start = firstObj;
+    end = candidate.lastIndexOf('}');
+  } else if (firstArr !== -1) {
+    start = firstArr;
+    end = candidate.lastIndexOf(']');
+  }
+
+  if (start !== -1 && end > start) {
+    candidate = candidate.slice(start, end + 1);
+  }
+
+  // Attempt direct parse first
+  try {
+    return { ok: true, data: JSON.parse(candidate) as T };
+  } catch {
+    // Repair common local-model quirks: trailing commas before } or ], smart quotes
+    const repaired = candidate
+      .replace(/[\u201C\u201D]/g, '"')
+      .replace(/,\s*([}\]])/g, '$1');
+
+    try {
+      return { ok: true, data: JSON.parse(repaired) as T };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? `JSON repair failed: ${err.message}` : 'Unable to parse model JSON output.',
+      };
+    }
+  }
+}
+
+/**
+ * Evaluates a free-response answer locally when offline (keyword overlap fallback
+ * for local Ollama or deterministic scoring preview).
+ */
+export function scoreLocalFreeResponse(
+  answer: string,
+  rubric: string
+): { scorePct: number; matchedTerms: string[]; missingTerms: string[] } {
+  const normalize = (text: string) =>
+    text
+      .toLowerCase()
+      .replace(/[^a-z0-9\s-]/g, ' ')
+      .split(/\s+/)
+      .filter((w) => w.length >= 4);
+
+  const stopWords = new Set([
+    'that', 'this', 'with', 'from', 'into', 'when', 'where', 'which', 'their', 'about',
+    'have', 'been', 'will', 'should', 'must', 'because', 'while', 'using', 'used', 'between',
+  ]);
+
+  const rubricTerms = Array.from(new Set(normalize(rubric).filter((w) => !stopWords.has(w)))).slice(0, 12);
+  if (rubricTerms.length === 0) {
+    return { scorePct: answer.trim().length > 15 ? 80 : 0, matchedTerms: [], missingTerms: [] };
+  }
+
+  const answerWords = new Set(normalize(answer));
+  const matchedTerms = rubricTerms.filter((t) => answerWords.has(t));
+  const missingTerms = rubricTerms.filter((t) => !answerWords.has(t));
+  const scorePct = Math.round((matchedTerms.length / rubricTerms.length) * 100);
+
+  return { scorePct, matchedTerms, missingTerms };
+}
+
+/**
+ * Parses streamed Ollama /api/pull NDJSON chunks into percentage progress.
+ */
+export function parseOllamaPullChunk(ndjsonLine: string): {
+  status: string;
+  percent: number | null;
+} | null {
+  const clean = ndjsonLine.trim();
+  if (!clean) return null;
+  try {
+    const parsed = JSON.parse(clean) as {
+      status?: string;
+      completed?: number;
+      total?: number;
+    };
+    const status = parsed.status ?? 'Downloading';
+    if (typeof parsed.completed === 'number' && typeof parsed.total === 'number' && parsed.total > 0) {
+      const pct = Math.min(100, Math.max(0, Math.round((parsed.completed / parsed.total) * 100)));
+      return { status, percent: pct };
+    }
+    return { status, percent: status.toLowerCase() === 'success' ? 100 : null };
+  } catch {
+    return null;
+  }
+}
+
+export function validateDeckGenerationInput(title: string, notes: string): string | null {
+  if (!title.trim()) {
+    return 'Enter a deck title before generating study material.';
+  }
+  if (title.trim().length > 120) {
+    return 'Deck title must be 120 characters or fewer.';
+  }
+  if (notes.trim().length < 40) {
+    return 'Paste at least 40 characters of lecture notes or source text so the model has concrete material.';
+  }
+  if (notes.length > 40000) {
+    return 'Source notes exceed the 40,000-character single-request limit. Split into smaller sections.';
+  }
+  return null;
+}
+
+export function normalizeGeneratedDeck(
+  raw: {
+    subject?: string;
+    sourceSummary?: string;
+    flashcards?: Array<{ front: string; back: string; conceptId?: string }>;
+    quiz?: Array<{
+      type?: 'mcq' | 'free-response';
+      prompt: string;
+      options?: string[];
+      correctIndex?: number;
+      rubric?: string;
+      explanation: string;
+      conceptId?: string;
+    }>;
+    concepts?: Array<{ id?: string; label: string; summary: string; tier?: number }>;
+    edges?: Array<{ from: string; to: string; relation: string }>;
+  },
+  title: string,
+  generatedBy: string
+): StudyDeck {
+  const deckId = `deck-${Date.now()}`;
+  const rawConcepts = raw.concepts && raw.concepts.length > 0
+    ? raw.concepts
+    : [{ id: 'c1', label: title, summary: 'Core concept extracted from your notes.', tier: 0 }];
+
+  // Lay out concept nodes cleanly across tiers (3 columns max per tier)
+  const tierGroups = new Map<number, number>();
+  const concepts = rawConcepts.map((c, idx) => {
+    const tier = typeof c.tier === 'number' ? Math.max(0, Math.min(3, c.tier)) : Math.floor(idx / 2);
+    const col = tierGroups.get(tier) ?? 0;
+    tierGroups.set(tier, col + 1);
+    return {
+      id: c.id || `c${idx + 1}`,
+      label: c.label || `Concept ${idx + 1}`,
+      summary: c.summary || 'Key study concept.',
+      tier,
+      x: 110 + col * 210,
+      y: 75 + tier * 115,
+    };
+  });
+
+  const conceptIdSet = new Set(concepts.map((c) => c.id));
+  const fallbackConceptId = concepts[0].id;
+
+  const flashcards: Flashcard[] = (raw.flashcards ?? []).map((fc, idx) => ({
+    id: `${deckId}-fc-${idx + 1}`,
+    front: fc.front,
+    back: fc.back,
+    conceptId: fc.conceptId && conceptIdSet.has(fc.conceptId) ? fc.conceptId : fallbackConceptId,
+    easeFactor: 2.5,
+    intervalDays: 0,
+    repetitions: 0,
+  }));
+
+  const quiz: QuizQuestion[] = (raw.quiz ?? []).map((q, idx) => {
+    const isMcq = q.type !== 'free-response' && Array.isArray(q.options) && q.options.length >= 2;
+    return {
+      id: `${deckId}-q-${idx + 1}`,
+      type: isMcq ? 'mcq' : 'free-response',
+      prompt: q.prompt,
+      options: isMcq ? q.options : undefined,
+      correctIndex: isMcq ? Math.min(Math.max(0, q.correctIndex ?? 0), (q.options?.length ?? 1) - 1) : undefined,
+      rubric: !isMcq ? q.rubric || q.explanation : undefined,
+      explanation: q.explanation,
+      conceptId: q.conceptId && conceptIdSet.has(q.conceptId) ? q.conceptId : fallbackConceptId,
+    };
+  });
+
+  const edges = (raw.edges ?? []).filter((e) => conceptIdSet.has(e.from) && conceptIdSet.has(e.to));
+
+  return {
+    id: deckId,
+    title: title.trim(),
+    subject: raw.subject?.trim() || 'General Study',
+    updatedAt: new Date().toISOString().slice(0, 10),
+    sourceSummary: raw.sourceSummary?.trim() || 'Generated from user study notes.',
+    generatedBy,
+    flashcards,
+    quiz,
+    concepts,
+    edges,
+  };
+}
