@@ -10,10 +10,12 @@ import type {
   WorkloadMode,
 } from '../types/quizzedlet.ts';
 import {
+  computeGenerationDeficit,
   MAX_QUIZ_QUESTIONS,
   mergeGeneratedPayloads,
   planGenerationBatches,
   repairAndParseJson,
+  trimPayloadToTargets,
   type RawGeneratedDeckPayload,
 } from '../utils/studyEngine.ts';
 import {
@@ -353,12 +355,77 @@ ${sourceText.slice(0, 60000)}`;
         setProgressPct(Math.round(((step.batchIndex + 1) / batches.length) * 100));
       }
 
-      const mergedRaw = mergeGeneratedPayloads(collectedPayloads);
+      const targetFreshQuiz = batches.reduce((sum, b) => sum + b.quizCount, 0);
+      const starredPromptSet = new Set(
+        starredQuestions.map((q) => q.prompt.trim().toLowerCase())
+      );
+
+      let mergedRaw = mergeGeneratedPayloads(collectedPayloads);
+      for (let topUpRound = 0; topUpRound < 2; topUpRound++) {
+        const nonStarredFresh = (mergedRaw.quiz ?? []).filter(
+          (q) => !starredPromptSet.has((q.prompt ?? '').trim().toLowerCase())
+        );
+        const { missingQuiz } = computeGenerationDeficit(
+          { quiz: nonStarredFresh },
+          0,
+          targetFreshQuiz
+        );
+        if (missingQuiz === 0 || controller.signal.aborted) break;
+
+        const topUpBatches = planGenerationBatches(0, missingQuiz, batchSize);
+        for (const topStep of topUpBatches) {
+          if (controller.signal.aborted) break;
+          setProgressNote(
+            `Completing exact question count (+${topStep.quizCount} fresh question${topStep.quizCount === 1 ? '' : 's'})...`
+          );
+          try {
+            let extraPayload: RawGeneratedDeckPayload;
+            if (provider === 'local') {
+              extraPayload = await runLocalOllamaQuizBatch(
+                activeLocalModel,
+                deck.title,
+                topStep,
+                sourceText,
+                avoidPrompts,
+                controller.signal
+              );
+            } else {
+              const res = await runCloudQuizBatch(
+                deck.title,
+                topStep,
+                sourceText,
+                avoidPrompts,
+                controller.signal
+              );
+              extraPayload = res.payload;
+              finalModelLabel = res.modelUsed;
+            }
+            collectedPayloads.push(extraPayload);
+            for (const q of extraPayload.quiz ?? []) {
+              if (q.prompt) avoidPrompts.push(q.prompt);
+            }
+          } catch {
+            break;
+          }
+        }
+        mergedRaw = mergeGeneratedPayloads(collectedPayloads);
+      }
+
+      const trimmedFresh = trimPayloadToTargets(
+        {
+          ...mergedRaw,
+          quiz: (mergedRaw.quiz ?? []).filter(
+            (q) => !starredPromptSet.has((q.prompt ?? '').trim().toLowerCase())
+          ),
+        },
+        0,
+        targetFreshQuiz
+      );
       const conceptIdSet = new Set(deck.concepts.map((c) => c.id));
       const fallbackConceptId = deck.concepts[0]?.id ?? 'c1';
       const stamp = Date.now();
 
-      const freshQuestions: QuizQuestion[] = (mergedRaw.quiz ?? []).map((q, idx) =>
+      const freshQuestions: QuizQuestion[] = (trimmedFresh.quiz ?? []).map((q, idx) =>
         normalizeQuizQuestion(
           q,
           `${deck.id}-q-regen-${stamp}-${idx + 1}`,

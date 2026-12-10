@@ -80,11 +80,11 @@ export async function generateDeckBatchDirect(
   const response = await ai.models.generateContent({
     model: modelName,
     contents: `Generate a rigorous, accurate study deck titled "${params.title.trim()}" from the source notes below.${batchContext}${expansionClause}
-Produce:
+CRITICAL COUNT REQUIREMENT — count carefully and never return fewer items than requested:
 - A 1-2 sentence subject label and sourceSummary
 ${conceptDirective}
-- Exactly ${safeCardCount} high-yield flashcards (front + back + conceptId + source)
-- Exactly ${safeQuizCount} quiz items. ${quizTypeInstruction}
+- EXACTLY ${safeCardCount} unique high-yield flashcards (front + back + conceptId + source)
+- EXACTLY ${safeQuizCount} unique quiz items. ${quizTypeInstruction}
 Whenever "=== Source File: <fileName> [fileId: <id>] ===" headers or "--- Page N ---" / "--- Slide N ---" markers appear, populate each item's "source" with the exact fileId, fileName, integer pageOrSlideNumber, and concise sectionLabel.${avoidClause}
 
 Source Notes:

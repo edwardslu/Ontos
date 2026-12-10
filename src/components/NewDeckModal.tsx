@@ -63,6 +63,7 @@ import { resolveInlineMimeType } from '../utils/sourceCitations.ts';
 import {
   appendGeneratedContentToDeck,
   buildExistingCoverageContext,
+  computeGenerationDeficit,
   MAX_FLASHCARDS,
   MAX_QUIZ_QUESTIONS,
   MAX_SOURCE_CHARS,
@@ -70,6 +71,7 @@ import {
   normalizeGeneratedDeck,
   planGenerationBatches,
   repairAndParseJson,
+  trimPayloadToTargets,
   validateDeckGenerationInput,
   type ExistingDeckCoverage,
   type RawGeneratedDeckPayload,
@@ -182,6 +184,7 @@ const SIZE_PRESETS = [
   { label: 'Quick (10 / 10)', cards: 10, quiz: 10 },
   { label: 'Lecture (25 / 30)', cards: 25, quiz: 30 },
   { label: 'Midterm (40 / 60)', cards: 40, quiz: 60 },
+  { label: '100 Cards (100 / 20)', cards: 100, quiz: 20 },
   { label: '100 Quiz Exam (20 / 100)', cards: 20, quiz: 100 },
   { label: '100 Quiz Only (0 / 100)', cards: 0, quiz: 100 },
 ];
@@ -708,7 +711,8 @@ export function NewDeckModal({
       : 'concepts ([]), edges ([]),';
 
     const quizRules = buildQuizTypePromptInstructions(batchStep.quizCount, quizConfig);
-    const prompt = `Return ONLY valid flat JSON with keys: subject (string), sourceSummary (string), ${conceptClause} flashcards (array of ${batchStep.cardCount} {front, back, conceptId, source: {fileId, fileName, pageOrSlideNumber, sectionLabel}}), quiz (array of ${batchStep.quizCount} {type, prompt, options, correctIndex, correctBoolean, matchingPairs, acceptedAnswers, rubric, explanation, conceptId, source: {fileId, fileName, pageOrSlideNumber, sectionLabel}}).
+    const prompt = `Return ONLY valid flat JSON with keys: subject (string), sourceSummary (string), ${conceptClause} flashcards (array of EXACTLY ${batchStep.cardCount} unique items: {front, back, conceptId, source: {fileId, fileName, pageOrSlideNumber, sectionLabel}}), quiz (array of EXACTLY ${batchStep.quizCount} unique items: {type, prompt, options, correctIndex, correctBoolean, matchingPairs, acceptedAnswers, rubric, explanation, conceptId, source: {fileId, fileName, pageOrSlideNumber, sectionLabel}}).
+CRITICAL COUNT REQUIREMENT: Count carefully and return EXACTLY ${batchStep.cardCount} flashcards and EXACTLY ${batchStep.quizCount} quiz items — never return fewer than requested and never repeat an earlier prompt.
 Batch ${batchStep.batchIndex + 1} of ${batchStep.totalBatches} for "${deckTitle}".
 Quiz Requirements: ${quizRules}
 Whenever "=== Source File: <fileName> [fileId: <id>] ===" or "--- Page N ---" / "--- Slide N ---" markers appear, cite the exact fileId, fileName, and integer pageOrSlideNumber in source.${coverageClause}${avoidClause}
@@ -1026,7 +1030,70 @@ ${sourceText.slice(0, 60000)}`;
             setProgressPct(Math.round((completedBatchesAll / totalBatchesAll) * 100));
           }
 
-          const merged = mergeGeneratedPayloads(collectedPayloads);
+          const targetSegCards = batches.reduce((sum, b) => sum + b.cardCount, 0);
+          const targetSegQuiz = batches.reduce((sum, b) => sum + b.quizCount, 0);
+
+          let mergedSeg = mergeGeneratedPayloads(collectedPayloads);
+          for (let topUpRound = 0; topUpRound < 2; topUpRound++) {
+            const { missingCards, missingQuiz } = computeGenerationDeficit(
+              mergedSeg,
+              targetSegCards,
+              targetSegQuiz
+            );
+            if (missingCards === 0 && missingQuiz === 0) break;
+            if (controller.signal.aborted) break;
+
+            const topUpBatches = planGenerationBatches(
+              missingCards,
+              missingQuiz,
+              batchSize,
+              allowExtendedFlashcards
+            );
+            for (const topStep of topUpBatches) {
+              if (controller.signal.aborted) break;
+              setProgressNote(
+                `Subdeck ${segIdx + 1}/${segmentPlans.length} (${segment.title}) · Completing exact count (+${topStep.cardCount} card${topStep.cardCount === 1 ? '' : 's'}, +${topStep.quizCount} quiz)...`
+              );
+              const adjustedStep = { ...topStep, includeConcepts: false };
+              try {
+                let extraPayload: RawGeneratedDeckPayload;
+                if (provider === 'local') {
+                  extraPayload = await runLocalOllamaBatch(
+                    activeLocalModel,
+                    subdeckPromptTitle,
+                    adjustedStep,
+                    segment.combinedText,
+                    seenPrompts,
+                    controller.signal,
+                    existingCoverage
+                  );
+                } else {
+                  const res = await runCloudGeminiBatch(
+                    subdeckPromptTitle,
+                    adjustedStep,
+                    segment.combinedText,
+                    seenPrompts,
+                    controller.signal,
+                    existingCoverage
+                  );
+                  extraPayload = res.payload;
+                  finalModelLabel = res.modelUsed;
+                }
+                collectedPayloads.push(extraPayload);
+                for (const fc of extraPayload.flashcards ?? []) {
+                  if (fc.front) seenPrompts.push(fc.front);
+                }
+                for (const q of extraPayload.quiz ?? []) {
+                  if (q.prompt) seenPrompts.push(q.prompt);
+                }
+              } catch {
+                break;
+              }
+            }
+            mergedSeg = mergeGeneratedPayloads(collectedPayloads);
+          }
+
+          const merged = trimPayloadToTargets(mergedSeg, targetSegCards, targetSegQuiz);
           const segmentSourceRefs = toDeckSourceFileRefs(segment.files);
           const baseSubdeck = normalizeGeneratedDeck(
             merged,
@@ -1165,7 +1232,72 @@ ${sourceText.slice(0, 60000)}`;
           setProgressPct(Math.round(((step.batchIndex + 1) / step.totalBatches) * 100));
         }
 
-        const merged = mergeGeneratedPayloads(collectedPayloads);
+        const targetCardsSingle = batches.reduce((sum, b) => sum + b.cardCount, 0);
+        const targetQuizSingle = batches.reduce((sum, b) => sum + b.quizCount, 0);
+        let mergedRaw = mergeGeneratedPayloads(collectedPayloads);
+
+        // Top-up pass: if cross-batch deduplication or model under-delivery left a shortfall
+        // (e.g. 99 cards instead of 100), automatically request the exact remaining items.
+        for (let topUpRound = 0; topUpRound < 2; topUpRound++) {
+          const { missingCards, missingQuiz } = computeGenerationDeficit(
+            mergedRaw,
+            targetCardsSingle,
+            targetQuizSingle
+          );
+          if (missingCards === 0 && missingQuiz === 0) break;
+          if (controller.signal.aborted) break;
+
+          const topUpBatches = planGenerationBatches(
+            missingCards,
+            missingQuiz,
+            batchSize,
+            allowExtendedFlashcards
+          );
+          for (const topStep of topUpBatches) {
+            if (controller.signal.aborted) break;
+            setProgressNote(
+              `Completing exact target count (+${topStep.cardCount} card${topStep.cardCount === 1 ? '' : 's'}, +${topStep.quizCount} quiz)...`
+            );
+            const adjustedStep = { ...topStep, includeConcepts: false };
+            try {
+              let extraPayload: RawGeneratedDeckPayload;
+              if (provider === 'local') {
+                extraPayload = await runLocalOllamaBatch(
+                  activeLocalModel,
+                  effectiveTitle.trim(),
+                  adjustedStep,
+                  combinedSourceText,
+                  seenPrompts,
+                  controller.signal,
+                  existingCoverage
+                );
+              } else {
+                const res = await runCloudGeminiBatch(
+                  effectiveTitle.trim(),
+                  adjustedStep,
+                  combinedSourceText,
+                  seenPrompts,
+                  controller.signal,
+                  existingCoverage
+                );
+                extraPayload = res.payload;
+                finalModelLabel = res.modelUsed;
+              }
+              collectedPayloads.push(extraPayload);
+              for (const fc of extraPayload.flashcards ?? []) {
+                if (fc.front) seenPrompts.push(fc.front);
+              }
+              for (const q of extraPayload.quiz ?? []) {
+                if (q.prompt) seenPrompts.push(q.prompt);
+              }
+            } catch {
+              break;
+            }
+          }
+          mergedRaw = mergeGeneratedPayloads(collectedPayloads);
+        }
+
+        const merged = trimPayloadToTargets(mergedRaw, targetCardsSingle, targetQuizSingle);
         const deckSourceRefs = toDeckSourceFileRefs(fileItems);
         const wasMinimized = minimizedRef.current;
 

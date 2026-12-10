@@ -185,6 +185,42 @@ export function mergeGeneratedPayloads(
 }
 
 /**
+ * Computes how many unique flashcards and quiz items are still missing compared
+ * to the user's requested target counts (e.g. if a batch returned 19 instead of 20
+ * or cross-batch deduplication removed 1 duplicate, leaving 99 instead of 100).
+ */
+export function computeGenerationDeficit(
+  merged: RawGeneratedDeckPayload,
+  targetCards: number,
+  targetQuiz: number
+): { missingCards: number; missingQuiz: number } {
+  const haveCards = merged.flashcards?.length ?? 0;
+  const haveQuiz = merged.quiz?.length ?? 0;
+  return {
+    missingCards: Math.max(0, Math.floor(targetCards) - haveCards),
+    missingQuiz: Math.max(0, Math.floor(targetQuiz) - haveQuiz),
+  };
+}
+
+/**
+ * Trims over-delivered flashcards or quiz items to the exact requested targets
+ * without dropping concepts or metadata.
+ */
+export function trimPayloadToTargets(
+  merged: RawGeneratedDeckPayload,
+  targetCards: number,
+  targetQuiz: number
+): RawGeneratedDeckPayload {
+  const maxCards = Math.max(0, Math.floor(targetCards));
+  const maxQuiz = Math.max(0, Math.floor(targetQuiz));
+  return {
+    ...merged,
+    flashcards: (merged.flashcards ?? []).slice(0, maxCards),
+    quiz: (merged.quiz ?? []).slice(0, maxQuiz),
+  };
+}
+
+/**
  * Applies SM-2 spaced repetition update to a flashcard after user rating.
  */
 export function applySpacedRepetition(

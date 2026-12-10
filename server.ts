@@ -574,7 +574,7 @@ async function startServer() {
       const response = await ai.models.generateContent({
         model: 'gemini-4-hydrogen',
         contents: `Create study material for "${title.trim()}". ${batchInstruction}${expansionInstruction}
-Generate exactly ${safeCards} concise, high-retention flashcards and exactly ${safeQuiz} quiz questions.
+CRITICAL COUNT REQUIREMENT: Generate EXACTLY ${safeCards} unique, concise, high-retention flashcards (count from 1 to ${safeCards} — never return fewer) and EXACTLY ${safeQuiz} unique quiz questions (count from 1 to ${safeQuiz} — never return fewer).
 Quiz Requirements: ${quizTypeInstruction}
 ${conceptInstruction}
 Whenever the source material includes "=== Source File: <fileName> [fileId: <id>] ===" headers or "--- Page N ---" / "--- Slide N ---" markers, populate each flashcard and quiz item's "source" object with the exact fileId, fileName, integer pageOrSlideNumber (when present), and concise sectionLabel.${avoidInstruction}

@@ -27,6 +27,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Shuffle,
   Star,
   Sun,
   Trash2,
@@ -72,7 +73,13 @@ import {
   resolveDesktopGeminiApiKey,
 } from '../utils/tauriBridge.ts';
 import { gradeFreeResponseDirect } from '../utils/desktopGemini.ts';
+import {
+  reconcileShuffledOrder,
+  shuffleCardIds,
+  type StudySearchResult,
+} from '../utils/studyTools.ts';
 import { SourcePreviewModal } from './SourcePreviewModal.tsx';
+import { StudySearchBar } from './StudySearchBar.tsx';
 import { ContextMenu, type ContextMenuItem } from './ContextMenu.tsx';
 import { RegenerateQuizModal } from './RegenerateQuizModal.tsx';
 import {
@@ -163,10 +170,14 @@ export function StudyWorkspace({
 
   const [tab, setTab] = useState<StudyTab>('flashcards');
   const [cardIndex, setCardIndex] = useState(0);
+  const [isShuffled, setIsShuffled] = useState(false);
+  const [shuffledCardIds, setShuffledCardIds] = useState<string[]>([]);
   const [flipped, setFlipped] = useState(false);
   const [frontSourceRevealed, setFrontSourceRevealed] = useState(false);
   const [sourcePreview, setSourcePreview] = useState<OpenSourceResult | null>(null);
   const [openingSourceKey, setOpeningSourceKey] = useState<string | null>(null);
+  const [pendingJump, setPendingJump] = useState<StudySearchResult | null>(null);
+  const [highlightedQuizId, setHighlightedQuizId] = useState<string | null>(null);
 
   // Course Folder & Subdeck tree UI state
   const [collapsedFolders, setCollapsedFolders] = useState<Record<string, boolean>>({});
@@ -230,8 +241,27 @@ export function StudyWorkspace({
   // Concept graph state
   const [selectedConceptId, setSelectedConceptId] = useState<string | null>(null);
 
-  // Reset per-deck indexes when activeDeck changes
+  // Displayed flashcards (respecting active shuffle order)
+  const displayedFlashcards = useMemo(() => {
+    if (!activeDeck) return [];
+    if (!isShuffled) return activeDeck.flashcards;
+    const orderedIds = reconcileShuffledOrder(
+      shuffledCardIds,
+      activeDeck.flashcards.map((fc) => fc.id)
+    );
+    const byId = new Map(activeDeck.flashcards.map((fc) => [fc.id, fc]));
+    return orderedIds
+      .map((id) => byId.get(id))
+      .filter((fc): fc is Flashcard => Boolean(fc));
+  }, [activeDeck, isShuffled, shuffledCardIds]);
+
+  // Reset per-deck indexes when activeDeck changes (unless executing a search jump)
   useEffect(() => {
+    setIsShuffled(false);
+    setShuffledCardIds([]);
+    if (pendingJump && activeDeck && pendingJump.deckId === activeDeck.id) {
+      return;
+    }
     setCardIndex(0);
     setFlipped(false);
     setQuizPage(0);
@@ -239,12 +269,53 @@ export function StudyWorkspace({
     setSelectedConceptId(activeDeck?.concepts[0]?.id ?? null);
     if (activeDeck && activeDeck.flashcards.length === 0 && activeDeck.quiz.length > 0) {
       setTab('quiz');
+    } else if (activeDeck && activeDeck.quiz.length === 0 && activeDeck.flashcards.length > 0) {
+      setTab('flashcards');
     }
   }, [activeDeck?.id]);
 
+  // Execute pending cross-deck or in-deck search jump once activeDeck matches
+  useEffect(() => {
+    if (!pendingJump || !activeDeck || pendingJump.deckId !== activeDeck.id) return;
+
+    if (pendingJump.kind === 'flashcard') {
+      setTab('flashcards');
+      setIsShuffled(false);
+      setShuffledCardIds([]);
+      const idx = activeDeck.flashcards.findIndex((fc) => fc.id === pendingJump.itemId);
+      setCardIndex(idx >= 0 ? idx : 0);
+      setFlipped(false);
+    } else if (pendingJump.kind === 'quiz') {
+      setTab('quiz');
+      setQuizFilter('all');
+      const idx = activeDeck.quiz.findIndex((q) => q.id === pendingJump.itemId);
+      const targetPage = idx >= 0 ? Math.floor(idx / QUIZ_PAGE_SIZE) : 0;
+      setQuizPage(targetPage);
+      setHighlightedQuizId(pendingJump.itemId);
+      window.setTimeout(() => {
+        const el = document.querySelector<HTMLElement>(
+          `article[data-quiz-id="${pendingJump.itemId}"]`
+        );
+        el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }, 60);
+    } else if (pendingJump.kind === 'concept') {
+      setTab('graph');
+      setSelectedConceptId(pendingJump.itemId);
+    }
+
+    setPendingJump(null);
+  }, [pendingJump, activeDeck]);
+
+  // Auto-clear search quiz highlight ring after a short pulse
+  useEffect(() => {
+    if (!highlightedQuizId) return;
+    const timer = window.setTimeout(() => setHighlightedQuizId(null), 2600);
+    return () => window.clearTimeout(timer);
+  }, [highlightedQuizId]);
+
   // Keyboard shortcuts for flashcard review
   useEffect(() => {
-    if (tab !== 'flashcards' || !activeDeck || activeDeck.flashcards.length === 0) return;
+    if (tab !== 'flashcards' || displayedFlashcards.length === 0) return;
 
     const handleKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -255,21 +326,21 @@ export function StudyWorkspace({
         setFlipped((prev) => !prev);
       } else if (e.key === 'ArrowRight') {
         setFlipped(false);
-        setCardIndex((prev) => (prev + 1) % activeDeck.flashcards.length);
+        setCardIndex((prev) => (prev + 1) % displayedFlashcards.length);
       } else if (e.key === 'ArrowLeft') {
         setFlipped(false);
-        setCardIndex((prev) => (prev - 1 + activeDeck.flashcards.length) % activeDeck.flashcards.length);
+        setCardIndex((prev) => (prev - 1 + displayedFlashcards.length) % displayedFlashcards.length);
       }
     };
 
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
-  }, [tab, activeDeck]);
+  }, [tab, displayedFlashcards.length]);
 
   // Reset per-card spoiler reveal state when navigating to a different card or deck
   useEffect(() => {
     setFrontSourceRevealed(false);
-  }, [cardIndex, activeDeck?.id]);
+  }, [cardIndex, activeDeck?.id, isShuffled]);
 
   const handleOpenSource = async (citation: SourceCitation, keyId?: string) => {
     const busyKey = keyId ?? citation.fileId;
@@ -305,9 +376,52 @@ export function StudyWorkspace({
   }
 
   const mastery = calculateDeckMastery(activeDeck);
-  const currentCard = activeDeck.flashcards[Math.min(cardIndex, Math.max(0, activeDeck.flashcards.length - 1))];
+  const safeCardIndex = Math.min(cardIndex, Math.max(0, displayedFlashcards.length - 1));
+  const currentCard = displayedFlashcards[safeCardIndex];
   const selectedConcept =
     activeDeck.concepts.find((c) => c.id === selectedConceptId) ?? activeDeck.concepts[0] ?? null;
+
+  const handleToggleShuffle = () => {
+    if (activeDeck.flashcards.length < 2) return;
+    if (isShuffled) {
+      // Preserve current card when returning to original deck order
+      const origIdx = currentCard
+        ? activeDeck.flashcards.findIndex((fc) => fc.id === currentCard.id)
+        : 0;
+      setIsShuffled(false);
+      setShuffledCardIds([]);
+      setCardIndex(origIdx >= 0 ? origIdx : 0);
+      setFlipped(false);
+    } else {
+      const nextOrder = shuffleCardIds(activeDeck.flashcards.map((fc) => fc.id));
+      setShuffledCardIds(nextOrder);
+      setIsShuffled(true);
+      setCardIndex(0);
+      setFlipped(false);
+    }
+  };
+
+  const handleReshuffle = () => {
+    if (activeDeck.flashcards.length < 2) return;
+    const baseIds =
+      shuffledCardIds.length > 0
+        ? reconcileShuffledOrder(
+            shuffledCardIds,
+            activeDeck.flashcards.map((fc) => fc.id)
+          )
+        : activeDeck.flashcards.map((fc) => fc.id);
+    setShuffledCardIds(shuffleCardIds(baseIds));
+    setIsShuffled(true);
+    setCardIndex(0);
+    setFlipped(false);
+  };
+
+  const handleSelectSearchResult = (result: StudySearchResult) => {
+    setPendingJump(result);
+    if (result.deckId !== activeDeck.id) {
+      onSelectDeck(result.deckId);
+    }
+  };
 
   const handleRateCard = (rating: MasteryRating) => {
     if (!currentCard) return;
@@ -318,8 +432,8 @@ export function StudyWorkspace({
     };
     onUpdateDeck(updatedDeck);
     setFlipped(false);
-    if (activeDeck.flashcards.length > 1) {
-      setCardIndex((prev) => (prev + 1) % activeDeck.flashcards.length);
+    if (displayedFlashcards.length > 1) {
+      setCardIndex((prev) => (prev + 1) % displayedFlashcards.length);
     }
   };
 
@@ -1099,7 +1213,7 @@ export function StudyWorkspace({
               </div>
             </button>
 
-            <div className="flex shrink-0 items-center gap-0.5 opacity-80 transition-opacity group-hover:opacity-100">
+            <div className="flex shrink-0 items-center gap-0.5">
               <button
                 type="button"
                 title={isSubdeck ? 'Edit subdeck' : 'Edit deck'}
@@ -1502,6 +1616,13 @@ export function StudyWorkspace({
 
       {/* Main Study Viewport */}
       <main className="min-w-0 flex-1 px-4 py-6 sm:px-8 lg:py-8">
+        {/* Global / In-Deck Search for Flashcards, Quizzes, and Key Concepts */}
+        <StudySearchBar
+          decks={decks}
+          activeDeckId={activeDeck.id}
+          onSelectResult={handleSelectSearchResult}
+        />
+
         {/* Contextual Header, Breadcrumb & Mode Switcher */}
         <div className="flex flex-col justify-between gap-4 border-b border-slate-200 pb-5 sm:flex-row sm:items-end dark:border-slate-800">
           <div className="min-w-0">
@@ -1545,25 +1666,36 @@ export function StudyWorkspace({
               >
                 {activeRouteLabel}
               </button>
-              <span aria-hidden="true">·</span>
+            </div>
+            <h1 className="mt-1 font-display text-2xl font-bold tracking-tight text-slate-950 sm:text-3xl dark:text-white">
+              {activeDeck.title}
+            </h1>
+            <p className="mt-1.5 max-w-3xl text-sm text-slate-600 dark:text-slate-400">
+              {activeDeck.sourceSummary}
+            </p>
+
+            {/* Universal Deck Editing Toolbar (Shared identically across Web, Windows EXE, and Android APK) */}
+            <div
+              role="toolbar"
+              aria-label="Deck actions"
+              className="mt-3 flex flex-wrap items-center gap-1.5"
+            >
               <button
                 type="button"
                 onClick={() => setEditingDeck(activeDeck)}
-                className="inline-flex items-center gap-1 font-medium text-slate-700 hover:text-blue-700 dark:text-slate-300 dark:hover:text-blue-400"
+                className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition-colors hover:border-slate-300 hover:text-slate-950 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300 dark:hover:text-white"
               >
                 <Pencil className="h-3 w-3" aria-hidden="true" />
                 <span>Edit Deck</span>
               </button>
-              <span aria-hidden="true">·</span>
               <button
                 type="button"
                 onClick={() => onOpenNewDeck({ appendToDeckId: activeDeck.id })}
-                className="inline-flex items-center gap-1 font-medium text-blue-700 hover:underline dark:text-blue-400"
+                className="inline-flex items-center gap-1.5 rounded-md border border-blue-200 bg-blue-50/70 px-2.5 py-1 text-xs font-medium text-blue-800 transition-colors hover:bg-blue-100 dark:border-blue-900/60 dark:bg-blue-950/40 dark:text-blue-200 dark:hover:bg-blue-950/70"
               >
                 <FilePlus2 className="h-3 w-3" aria-hidden="true" />
                 <span>Add Files &amp; Expand</span>
               </button>
-              <span aria-hidden="true">·</span>
               <button
                 type="button"
                 onClick={() =>
@@ -1572,31 +1704,63 @@ export function StudyWorkspace({
                     parentDeckId: activeDeck.id,
                   })
                 }
-                className="inline-flex items-center gap-1 font-medium text-slate-700 hover:text-blue-700 dark:text-slate-300 dark:hover:text-blue-400"
+                className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition-colors hover:border-slate-300 hover:text-slate-950 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300 dark:hover:text-white"
               >
                 <Plus className="h-3 w-3" aria-hidden="true" />
                 <span>Add Subdeck</span>
               </button>
-              {activeDeck.parentDeckId && (
-                <>
-                  <span aria-hidden="true">·</span>
+              <button
+                type="button"
+                onClick={() => handleOpenMoveDrawer(activeDeck)}
+                className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition-colors hover:border-slate-300 hover:text-slate-950 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300 dark:hover:text-white"
+              >
+                <FolderInput className="h-3 w-3" aria-hidden="true" />
+                <span>Move</span>
+              </button>
+              {(() => {
+                const isSub = Boolean(activeDeck.parentDeckId);
+                const mergeTarget = isSub
+                  ? decks.find((d) => d.id !== activeDeck.id && Boolean(d.parentDeckId))
+                  : decks.find((d) => d.id !== activeDeck.id && !d.parentDeckId);
+                if (!mergeTarget) return null;
+                return (
                   <button
                     type="button"
-                    onClick={() => onPromoteSubdeck(activeDeck.id)}
-                    className="inline-flex items-center gap-1 font-medium text-slate-700 hover:text-blue-700 dark:text-slate-300 dark:hover:text-blue-400"
+                    onClick={() =>
+                      setMergePrompt({
+                        mode: isSub ? 'subdecks-combine' : 'decks-into-subdecks',
+                        sourceDeckId: activeDeck.id,
+                        targetDeckId: mergeTarget.id,
+                      })
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition-colors hover:border-slate-300 hover:text-slate-950 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300 dark:hover:text-white"
                   >
-                    <ArrowUpRight className="h-3 w-3" aria-hidden="true" />
-                    <span>Pull Out as Deck</span>
+                    <GitMerge className="h-3 w-3" aria-hidden="true" />
+                    <span>{isSub ? 'Merge Subdeck' : 'Merge Deck'}</span>
                   </button>
-                </>
+                );
+              })()}
+              {activeDeck.parentDeckId && (
+                <button
+                  type="button"
+                  onClick={() => onPromoteSubdeck(activeDeck.id)}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition-colors hover:border-slate-300 hover:text-slate-950 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300 dark:hover:text-white"
+                >
+                  <ArrowUpRight className="h-3 w-3" aria-hidden="true" />
+                  <span>Pull Out as Deck</span>
+                </button>
+              )}
+              {decks.length > 1 && (
+                <button
+                  type="button"
+                  onClick={() => onDeleteDeck(activeDeck.id)}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-red-600 transition-colors hover:border-red-200 hover:bg-red-50 dark:border-slate-800 dark:bg-slate-900 dark:text-red-400 dark:hover:bg-red-950/40"
+                >
+                  <Trash2 className="h-3 w-3" aria-hidden="true" />
+                  <span>Delete</span>
+                </button>
               )}
             </div>
-            <h1 className="mt-1 font-display text-2xl font-bold tracking-tight text-slate-950 sm:text-3xl dark:text-white">
-              {activeDeck.title}
-            </h1>
-            <p className="mt-1.5 max-w-3xl text-sm text-slate-600 dark:text-slate-400">
-              {activeDeck.sourceSummary}
-            </p>
           </div>
 
           <div
@@ -1764,7 +1928,12 @@ export function StudyWorkspace({
           <div className="mt-6 max-w-3xl">
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
               <span className="font-mono tabular-nums">
-                Card {cardIndex + 1} of {activeDeck.flashcards.length} · Interval {currentCard.intervalDays}d · Ease {currentCard.easeFactor.toFixed(2)}
+                Card {safeCardIndex + 1} of {displayedFlashcards.length} · Interval {currentCard.intervalDays}d · Ease {currentCard.easeFactor.toFixed(2)}
+                {isShuffled && (
+                  <span className="ml-2 font-sans font-semibold text-blue-700 dark:text-blue-400">
+                    · Shuffled
+                  </span>
+                )}
               </span>
               <div className="flex flex-wrap items-center gap-1.5">
                 <button
@@ -1950,13 +2119,13 @@ export function StudyWorkspace({
             </div>
 
             <div className="mt-5 flex flex-wrap items-center justify-between gap-4">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
                   onClick={() => {
                     setFlipped(false);
                     setCardIndex(
-                      (prev) => (prev - 1 + activeDeck.flashcards.length) % activeDeck.flashcards.length
+                      (prev) => (prev - 1 + displayedFlashcards.length) % displayedFlashcards.length
                     );
                   }}
                   aria-label="Previous flashcard"
@@ -1977,7 +2146,7 @@ export function StudyWorkspace({
                   type="button"
                   onClick={() => {
                     setFlipped(false);
-                    setCardIndex((prev) => (prev + 1) % activeDeck.flashcards.length);
+                    setCardIndex((prev) => (prev + 1) % displayedFlashcards.length);
                   }}
                   aria-label="Next flashcard"
                   className="inline-flex h-10 items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 text-sm font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
@@ -1985,6 +2154,33 @@ export function StudyWorkspace({
                   <span>Next</span>
                   <ChevronRight className="h-4 w-4" />
                 </button>
+                <button
+                  type="button"
+                  aria-pressed={isShuffled}
+                  disabled={displayedFlashcards.length < 2}
+                  onClick={handleToggleShuffle}
+                  title={isShuffled ? 'Return flashcards to original order' : 'Shuffle flashcard order'}
+                  className={`inline-flex h-10 items-center gap-1.5 rounded-lg border px-3.5 text-sm font-medium transition-colors disabled:opacity-45 ${
+                    isShuffled
+                      ? 'border-blue-600 bg-blue-50 text-blue-800 hover:bg-blue-100 dark:border-blue-500 dark:bg-blue-950/50 dark:text-blue-200'
+                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  <Shuffle className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{isShuffled ? 'Shuffled' : 'Shuffle'}</span>
+                </button>
+                {isShuffled && displayedFlashcards.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={handleReshuffle}
+                    aria-label="Reshuffle flashcards"
+                    title="Generate a new random card order"
+                    className="inline-flex h-10 items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-600 hover:bg-slate-50 hover:text-slate-950 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Reshuffle</span>
+                  </button>
+                )}
               </div>
 
               <div className="flex flex-wrap items-center gap-2" aria-label="Spaced repetition rating">
@@ -2299,10 +2495,12 @@ export function StudyWorkspace({
                       data-quiz-id={q.id}
                       data-quiz-card-type="mcq"
                       onContextMenu={(e) => openQuizContextMenu(e, q, idx)}
-                      className={`rounded-xl border bg-white p-6 dark:bg-slate-900 ${
-                        q.starred
-                          ? 'border-amber-300 dark:border-amber-800/80'
-                          : 'border-slate-200 dark:border-slate-800'
+                      className={`rounded-xl border bg-white p-6 transition-shadow dark:bg-slate-900 ${
+                        highlightedQuizId === q.id
+                          ? 'border-blue-600 ring-2 ring-blue-500/35 dark:border-blue-400'
+                          : q.starred
+                            ? 'border-amber-300 dark:border-amber-800/80'
+                            : 'border-slate-200 dark:border-slate-800'
                       }`}
                     >
                       {renderQuizCardHeader(q, idx)}
@@ -2387,10 +2585,12 @@ export function StudyWorkspace({
                       data-quiz-id={q.id}
                       data-quiz-card-type="true-false"
                       onContextMenu={(e) => openQuizContextMenu(e, q, idx)}
-                      className={`rounded-xl border bg-white p-6 dark:bg-slate-900 ${
-                        q.starred
-                          ? 'border-amber-300 dark:border-amber-800/80'
-                          : 'border-slate-200 dark:border-slate-800'
+                      className={`rounded-xl border bg-white p-6 transition-shadow dark:bg-slate-900 ${
+                        highlightedQuizId === q.id
+                          ? 'border-blue-600 ring-2 ring-blue-500/35 dark:border-blue-400'
+                          : q.starred
+                            ? 'border-amber-300 dark:border-amber-800/80'
+                            : 'border-slate-200 dark:border-slate-800'
                       }`}
                     >
                       {renderQuizCardHeader(q, idx)}
@@ -2472,10 +2672,12 @@ export function StudyWorkspace({
                       data-quiz-id={q.id}
                       data-quiz-card-type="matching"
                       onContextMenu={(e) => openQuizContextMenu(e, q, idx)}
-                      className={`rounded-xl border bg-white p-6 dark:bg-slate-900 ${
-                        q.starred
-                          ? 'border-amber-300 dark:border-amber-800/80'
-                          : 'border-slate-200 dark:border-slate-800'
+                      className={`rounded-xl border bg-white p-6 transition-shadow dark:bg-slate-900 ${
+                        highlightedQuizId === q.id
+                          ? 'border-blue-600 ring-2 ring-blue-500/35 dark:border-blue-400'
+                          : q.starred
+                            ? 'border-amber-300 dark:border-amber-800/80'
+                            : 'border-slate-200 dark:border-slate-800'
                       }`}
                     >
                       {renderQuizCardHeader(q, idx)}
@@ -2588,10 +2790,12 @@ export function StudyWorkspace({
                       data-quiz-id={q.id}
                       data-quiz-card-type="fill-blank"
                       onContextMenu={(e) => openQuizContextMenu(e, q, idx)}
-                      className={`rounded-xl border bg-white p-6 dark:bg-slate-900 ${
-                        q.starred
-                          ? 'border-amber-300 dark:border-amber-800/80'
-                          : 'border-slate-200 dark:border-slate-800'
+                      className={`rounded-xl border bg-white p-6 transition-shadow dark:bg-slate-900 ${
+                        highlightedQuizId === q.id
+                          ? 'border-blue-600 ring-2 ring-blue-500/35 dark:border-blue-400'
+                          : q.starred
+                            ? 'border-amber-300 dark:border-amber-800/80'
+                            : 'border-slate-200 dark:border-slate-800'
                       }`}
                     >
                       {renderQuizCardHeader(q, idx)}
@@ -2663,10 +2867,12 @@ export function StudyWorkspace({
                     data-quiz-id={q.id}
                     data-quiz-card-type={isShort ? 'short-answer' : 'long-answer'}
                     onContextMenu={(e) => openQuizContextMenu(e, q, idx)}
-                    className={`rounded-xl border bg-white p-6 dark:bg-slate-900 ${
-                      q.starred
-                        ? 'border-amber-300 dark:border-amber-800/80'
-                        : 'border-slate-200 dark:border-slate-800'
+                    className={`rounded-xl border bg-white p-6 transition-shadow dark:bg-slate-900 ${
+                      highlightedQuizId === q.id
+                        ? 'border-blue-600 ring-2 ring-blue-500/35 dark:border-blue-400'
+                        : q.starred
+                          ? 'border-amber-300 dark:border-amber-800/80'
+                          : 'border-slate-200 dark:border-slate-800'
                     }`}
                   >
                     {renderQuizCardHeader(q, idx)}

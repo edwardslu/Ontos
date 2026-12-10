@@ -1,3 +1,4 @@
+import { useId } from 'react';
 import type {
   QuizGenerationConfig,
   SelectableQuizType,
@@ -19,6 +20,7 @@ export function QuizTypeSelector({
   onChange,
   compact = false,
 }: QuizTypeSelectorProps) {
+  const mcqLabelId = useId();
   const mcqEnabled = value.types.includes('mcq');
   const allSelected = value.types.length === QUIZ_TYPE_OPTIONS.length;
 
@@ -107,14 +109,14 @@ export function QuizTypeSelector({
       {mcqEnabled && (
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-2.5 dark:border-slate-800">
           <span
-            id="mcq-choices-count-label"
+            id={mcqLabelId}
             className="text-xs font-medium text-slate-700 dark:text-slate-300"
           >
             Multiple Choice Answer Choices
           </span>
           <div
             role="radiogroup"
-            aria-labelledby="mcq-choices-count-label"
+            aria-labelledby={mcqLabelId}
             className="flex flex-wrap items-center gap-1.5"
           >
             {MCQ_OPTION_COUNTS.map((count) => {
@@ -127,7 +129,7 @@ export function QuizTypeSelector({
                   aria-checked={selected}
                   data-mcq-choices={count}
                   onClick={() => onChange({ ...value, mcqOptionCount: count })}
-                  className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium whitespace-nowrap ${
                     selected
                       ? 'border-blue-600 bg-blue-50 text-blue-900 dark:border-blue-500 dark:bg-blue-950/50 dark:text-blue-200'
                       : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300 hover:text-slate-950 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-400 dark:hover:text-white'
