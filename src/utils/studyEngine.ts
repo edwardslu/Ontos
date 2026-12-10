@@ -144,29 +144,190 @@ export function planGenerationBatches(
   }));
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Coerces an untrusted LLM JSON field into an array of plain objects.
+ * Local models using `json_object` mode occasionally emit:
+ *  - a single item object `{ front, back }` instead of `[{ front, back }]`
+ *  - a keyed dictionary `{ "1": {...}, "2": {...} }`
+ *  - a nested wrapper `{ items: [...] }` or `{ questions: [...] }`
+ *  - an empty object `{}` or primitive instead of `[]`
+ */
+function coerceToRecordArray(
+  value: unknown,
+  singleItemKeys: string[],
+  nestedWrapperKeys: string[] = ['items', 'list', 'data', 'results']
+): Record<string, unknown>[] {
+  if (Array.isArray(value)) {
+    return value.filter(isPlainObject);
+  }
+  if (!isPlainObject(value)) {
+    return [];
+  }
+
+  for (const wrapperKey of nestedWrapperKeys) {
+    const nested = value[wrapperKey];
+    if (Array.isArray(nested)) {
+      return nested.filter(isPlainObject);
+    }
+  }
+
+  const keys = Object.keys(value);
+  if (keys.length === 0) {
+    return [];
+  }
+
+  // If the object itself has the shape of a single item (e.g. { front, back } or { prompt, options })
+  if (singleItemKeys.some((k) => k in value)) {
+    return [value];
+  }
+
+  // Otherwise unwrap keyed maps like { "1": {...}, "2": {...} }
+  const objectValues = Object.values(value).filter(isPlainObject);
+  if (objectValues.length > 0) {
+    return objectValues;
+  }
+
+  return [];
+}
+
+function coerceOptionalText(value: unknown): string {
+  if (typeof value === 'string') return value.trim();
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value).trim();
+  return '';
+}
+
+/**
+ * Sanitizes any parsed LLM batch response so `flashcards`, `quiz`, `concepts`, and `edges`
+ * are guaranteed to be valid arrays and individual fields are safe to iterate/trim.
+ * Prevents V8 `TypeError: object is not iterable (cannot read property Symbol(Symbol.iterator))`
+ * when local Ollama models drift from array syntax under `json_object` mode.
+ */
+export function sanitizeGeneratedDeckPayload(raw: unknown): RawGeneratedDeckPayload {
+  if (!isPlainObject(raw)) {
+    return {
+      concepts: [],
+      edges: [],
+      flashcards: [],
+      quiz: [],
+    };
+  }
+
+  const rawFlashcards = coerceToRecordArray(
+    raw.flashcards ?? raw.cards,
+    ['front', 'question', 'term'],
+    ['flashcards', 'cards', 'items', 'list', 'data']
+  );
+
+  const flashcards: NonNullable<RawGeneratedDeckPayload['flashcards']> = [];
+  for (const item of rawFlashcards) {
+    const front = coerceOptionalText(item.front ?? item.question ?? item.term ?? item.prompt);
+    const back = coerceOptionalText(item.back ?? item.answer ?? item.definition ?? item.explanation);
+    if (!front) continue;
+    flashcards.push({
+      front,
+      back: back || 'Review linked concept notes.',
+      conceptId: coerceOptionalText(item.conceptId) || undefined,
+      source: isPlainObject(item.source) ? (item.source as RawSourceCitationInput) : undefined,
+    });
+  }
+
+  const rawQuiz = coerceToRecordArray(
+    raw.quiz ?? raw.questions ?? raw.quizQuestions,
+    ['prompt', 'question', 'statement'],
+    ['quiz', 'questions', 'items', 'list', 'data']
+  );
+
+  const quiz: RawQuizQuestionInput[] = [];
+  for (const item of rawQuiz) {
+    const prompt = coerceOptionalText(item.prompt ?? item.question ?? item.statement);
+    if (!prompt) continue;
+    quiz.push({
+      ...(item as RawQuizQuestionInput),
+      prompt,
+      explanation: coerceOptionalText(item.explanation) || undefined,
+      rubric: coerceOptionalText(item.rubric) || undefined,
+      conceptId: coerceOptionalText(item.conceptId) || undefined,
+      source: isPlainObject(item.source) ? (item.source as RawSourceCitationInput) : undefined,
+    });
+  }
+
+  const rawConcepts = coerceToRecordArray(
+    raw.concepts,
+    ['label', 'name', 'title'],
+    ['concepts', 'nodes', 'items', 'list', 'data']
+  );
+  const concepts: NonNullable<RawGeneratedDeckPayload['concepts']> = [];
+  for (const item of rawConcepts) {
+    const label = coerceOptionalText(item.label ?? item.name ?? item.title);
+    if (!label) continue;
+    const rawTier = Number(item.tier);
+    concepts.push({
+      id: coerceOptionalText(item.id) || undefined,
+      label,
+      summary: coerceOptionalText(item.summary ?? item.description) || 'Key study concept.',
+      tier: Number.isFinite(rawTier) ? rawTier : undefined,
+    });
+  }
+
+  const rawEdges = coerceToRecordArray(
+    raw.edges,
+    ['from', 'source'],
+    ['edges', 'links', 'items', 'list', 'data']
+  );
+  const edges: NonNullable<RawGeneratedDeckPayload['edges']> = [];
+  for (const item of rawEdges) {
+    const from = coerceOptionalText(item.from ?? item.source);
+    const to = coerceOptionalText(item.to ?? item.target);
+    if (!from || !to) continue;
+    edges.push({
+      from,
+      to,
+      relation: coerceOptionalText(item.relation ?? item.label) || 'relates to',
+    });
+  }
+
+  return {
+    subject: coerceOptionalText(raw.subject) || undefined,
+    sourceSummary: coerceOptionalText(raw.sourceSummary) || undefined,
+    concepts,
+    edges,
+    flashcards,
+    quiz,
+  };
+}
+
 /**
  * Merges multiple chunked deck generation responses into a single deduplicated payload.
  */
 export function mergeGeneratedPayloads(
   payloads: RawGeneratedDeckPayload[]
 ): RawGeneratedDeckPayload {
-  const first = payloads[0] ?? {};
+  const sanitizedPayloads = (Array.isArray(payloads) ? payloads : []).map((part) =>
+    sanitizeGeneratedDeckPayload(part)
+  );
+  const firstWithMeta = sanitizedPayloads.find(
+    (p) => p.subject || p.sourceSummary || (p.concepts && p.concepts.length > 0)
+  ) ?? sanitizedPayloads[0] ?? {};
   const seenCardFronts = new Set<string>();
   const seenQuizPrompts = new Set<string>();
 
   const flashcards: NonNullable<RawGeneratedDeckPayload['flashcards']> = [];
   const quiz: NonNullable<RawGeneratedDeckPayload['quiz']> = [];
 
-  for (const part of payloads) {
+  for (const part of sanitizedPayloads) {
     for (const fc of part.flashcards ?? []) {
-      const key = fc.front.trim().toLowerCase();
+      const key = coerceOptionalText(fc.front).toLowerCase();
       if (key && !seenCardFronts.has(key)) {
         seenCardFronts.add(key);
         flashcards.push(fc);
       }
     }
     for (const q of part.quiz ?? []) {
-      const key = (q.prompt ?? '').trim().toLowerCase();
+      const key = coerceOptionalText(q.prompt).toLowerCase();
       if (key && !seenQuizPrompts.has(key)) {
         seenQuizPrompts.add(key);
         quiz.push(q);
@@ -175,10 +336,10 @@ export function mergeGeneratedPayloads(
   }
 
   return {
-    subject: first.subject,
-    sourceSummary: first.sourceSummary,
-    concepts: first.concepts ?? [],
-    edges: first.edges ?? [],
+    subject: firstWithMeta.subject,
+    sourceSummary: firstWithMeta.sourceSummary,
+    concepts: firstWithMeta.concepts ?? [],
+    edges: firstWithMeta.edges ?? [],
     flashcards,
     quiz,
   };
@@ -194,8 +355,8 @@ export function computeGenerationDeficit(
   targetCards: number,
   targetQuiz: number
 ): { missingCards: number; missingQuiz: number } {
-  const haveCards = merged.flashcards?.length ?? 0;
-  const haveQuiz = merged.quiz?.length ?? 0;
+  const haveCards = Array.isArray(merged.flashcards) ? merged.flashcards.length : 0;
+  const haveQuiz = Array.isArray(merged.quiz) ? merged.quiz.length : 0;
   return {
     missingCards: Math.max(0, Math.floor(targetCards) - haveCards),
     missingQuiz: Math.max(0, Math.floor(targetQuiz) - haveQuiz),
@@ -213,10 +374,11 @@ export function trimPayloadToTargets(
 ): RawGeneratedDeckPayload {
   const maxCards = Math.max(0, Math.floor(targetCards));
   const maxQuiz = Math.max(0, Math.floor(targetQuiz));
+  const safe = sanitizeGeneratedDeckPayload(merged);
   return {
-    ...merged,
-    flashcards: (merged.flashcards ?? []).slice(0, maxCards),
-    quiz: (merged.quiz ?? []).slice(0, maxQuiz),
+    ...safe,
+    flashcards: (safe.flashcards ?? []).slice(0, maxCards),
+    quiz: (safe.quiz ?? []).slice(0, maxQuiz),
   };
 }
 
@@ -440,12 +602,13 @@ export function validateDeckGenerationInput(
 }
 
 export function normalizeGeneratedDeck(
-  raw: RawGeneratedDeckPayload,
+  rawInput: RawGeneratedDeckPayload,
   title: string,
   generatedBy: string,
   sourceFiles: DeckSourceFileRef[] = [],
   preferredMcqOptionCount?: number
 ): StudyDeck {
+  const raw = sanitizeGeneratedDeckPayload(rawInput);
   const deckId = `deck-${Date.now()}`;
   const rawConcepts = raw.concepts && raw.concepts.length > 0
     ? raw.concepts
@@ -547,7 +710,7 @@ export function buildExistingCoverageContext(deck: StudyDeck): ExistingDeckCover
  */
 export function appendGeneratedContentToDeck(
   existingDeck: StudyDeck,
-  raw: RawGeneratedDeckPayload,
+  rawInput: RawGeneratedDeckPayload,
   generatedBy: string,
   newSourceFiles: DeckSourceFileRef[] = [],
   preferredMcqOptionCount?: number
@@ -557,6 +720,7 @@ export function appendGeneratedContentToDeck(
   addedQuiz: number;
   addedConcepts: number;
 } {
+  const raw = sanitizeGeneratedDeckPayload(rawInput);
   // Merge sourceFiles (deduplicated by fileId)
   const existingFileIds = new Set((existingDeck.sourceFiles ?? []).map((f) => f.fileId));
   const mergedSourceFiles: DeckSourceFileRef[] = [...(existingDeck.sourceFiles ?? [])];

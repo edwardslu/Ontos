@@ -6,12 +6,15 @@ import {
   buildExistingCoverageContext,
   calculateDeckMastery,
   mergeGeneratedPayloads,
+  normalizeGeneratedDeck,
   parseOllamaPullChunk,
   planGenerationBatches,
   planLocalBatches,
   repairAndParseJson,
+  sanitizeGeneratedDeckPayload,
   scoreLocalFreeResponse,
   validateDeckGenerationInput,
+  type RawGeneratedDeckPayload,
 } from './studyEngine.ts';
 import type { Flashcard, StudyDeck } from '../types/quizzedlet.ts';
 
@@ -244,3 +247,59 @@ test('buildExistingCoverageContext and appendGeneratedContentToDeck expand decks
   assert.equal(updatedDeck.concepts.length, 2);
   assert.equal(updatedDeck.sourceFiles?.length, 2);
 });
+
+test('sanitizeGeneratedDeckPayload & mergeGeneratedPayloads survive non-array local LLM objects without throwing', () => {
+  // Reproduces local Ollama json_object drift where flashcards/quiz/concepts/edges are plain objects
+  const malformedBatch1 = {
+    subject: 'Systems Programming',
+    sourceSummary: 'POSIX IPC and Signals',
+    concepts: { id: 'c1', label: 'Signals', summary: 'Async process notifications', tier: 0 },
+    edges: {},
+    flashcards: {
+      front: 'What does sigaction() configure?',
+      back: 'Installs a reliable POSIX signal handler.',
+      conceptId: 'c1',
+    },
+    quiz: {
+      questions: [
+        {
+          type: 'true-false',
+          prompt: 'SIGKILL can be caught by a user-defined signal handler.',
+          correctBoolean: false,
+          explanation: 'SIGKILL and SIGSTOP cannot be caught or ignored.',
+          conceptId: 'c1',
+        },
+      ],
+    },
+  } as unknown as RawGeneratedDeckPayload;
+
+  const malformedBatch2 = {
+    flashcards: {
+      '1': { front: 'What is a POSIX pipe?', back: 'Unidirectional byte stream between processes.' },
+      '2': { front: 'What does waitpid() prevent?', back: 'Zombie processes remaining in the process table.' },
+    },
+    quiz: {}, // Previously threw: TypeError: object is not iterable (cannot read property Symbol(Symbol.iterator))
+    concepts: 42,
+    edges: null,
+  } as unknown as RawGeneratedDeckPayload;
+
+  const sanitized1 = sanitizeGeneratedDeckPayload(malformedBatch1);
+  assert.equal(sanitized1.flashcards?.length, 1);
+  assert.equal(sanitized1.quiz?.length, 1);
+  assert.equal(sanitized1.concepts?.length, 1);
+  assert.equal(sanitized1.edges?.length, 0);
+
+  const sanitized2 = sanitizeGeneratedDeckPayload(malformedBatch2);
+  assert.equal(sanitized2.flashcards?.length, 2);
+  assert.equal(sanitized2.quiz?.length, 0);
+
+  const merged = mergeGeneratedPayloads([malformedBatch1, malformedBatch2]);
+  assert.equal(merged.flashcards?.length, 3);
+  assert.equal(merged.quiz?.length, 1);
+
+  const deck = normalizeGeneratedDeck(merged, 'CMPT 201', 'Ollama gemma4:12b (Local)');
+  assert.equal(deck.flashcards.length, 3);
+  assert.equal(deck.quiz.length, 1);
+  assert.equal(deck.concepts[0].label, 'Signals');
+});
+

@@ -15,6 +15,7 @@ import {
   mergeGeneratedPayloads,
   planGenerationBatches,
   repairAndParseJson,
+  sanitizeGeneratedDeckPayload,
   trimPayloadToTargets,
   type RawGeneratedDeckPayload,
 } from '../utils/studyEngine.ts';
@@ -180,7 +181,7 @@ ${sourceText.slice(0, 60000)}`;
       if (!repaired.ok) {
         throw new Error(repaired.error);
       }
-      return repaired.data;
+      return sanitizeGeneratedDeckPayload(repaired.data);
     };
 
     try {
@@ -218,7 +219,7 @@ ${sourceText.slice(0, 60000)}`;
         avoidPrompts: avoidPrompts.slice(-120),
         quizConfig,
       });
-      return { payload: res.deck, modelUsed: res.modelUsed };
+      return { payload: sanitizeGeneratedDeckPayload(res.deck), modelUsed: res.modelUsed };
     }
 
     const resp = await fetch('/api/study/generate', {
@@ -248,7 +249,7 @@ ${sourceText.slice(0, 60000)}`;
       throw new Error(data.error || `Quiz regeneration failed (HTTP ${resp.status}).`);
     }
     return {
-      payload: data.deck,
+      payload: sanitizeGeneratedDeckPayload(data.deck),
       modelUsed: data.modelUsed || 'Gemini 4 Hydrogen',
     };
   };
@@ -315,6 +316,13 @@ ${sourceText.slice(0, 60000)}`;
         ...deck.quiz.filter((q) => !q.starred).map((q) => q.prompt),
       ];
 
+      const isFatalBatchError = (err: unknown): boolean => {
+        if (controller.signal.aborted) return true;
+        const msg = err instanceof Error ? err.message : String(err);
+        return /cancel|api key|HTTP 401|HTTP 403|HTTP 404|No local Ollama models/i.test(msg);
+      };
+
+      let lastBatchError: unknown = null;
       for (const step of batches) {
         if (controller.signal.aborted) {
           throw new Error('Regeneration cancelled.');
@@ -326,33 +334,48 @@ ${sourceText.slice(0, 60000)}`;
           `Batch ${step.batchIndex + 1}/${batches.length}: generating ${step.quizCount} fresh question${step.quizCount === 1 ? '' : 's'}...`
         );
 
-        let batchPayload: RawGeneratedDeckPayload;
-        if (provider === 'local') {
-          batchPayload = await runLocalOllamaQuizBatch(
-            activeLocalModel,
-            deck.title,
-            step,
-            sourceText,
-            avoidPrompts,
-            controller.signal
-          );
-        } else {
-          const res = await runCloudQuizBatch(
-            deck.title,
-            step,
-            sourceText,
-            avoidPrompts,
-            controller.signal
-          );
-          batchPayload = res.payload;
-          finalModelLabel = res.modelUsed;
-        }
+        try {
+          let batchPayload: RawGeneratedDeckPayload;
+          if (provider === 'local') {
+            batchPayload = await runLocalOllamaQuizBatch(
+              activeLocalModel,
+              deck.title,
+              step,
+              sourceText,
+              avoidPrompts,
+              controller.signal
+            );
+          } else {
+            const res = await runCloudQuizBatch(
+              deck.title,
+              step,
+              sourceText,
+              avoidPrompts,
+              controller.signal
+            );
+            batchPayload = res.payload;
+            finalModelLabel = res.modelUsed;
+          }
 
-        collectedPayloads.push(batchPayload);
-        for (const q of batchPayload.quiz ?? []) {
-          if (q.prompt) avoidPrompts.push(q.prompt);
+          const safePayload = sanitizeGeneratedDeckPayload(batchPayload);
+          collectedPayloads.push(safePayload);
+          for (const q of Array.isArray(safePayload.quiz) ? safePayload.quiz : []) {
+            if (q.prompt) avoidPrompts.push(q.prompt);
+          }
+        } catch (batchErr) {
+          if (batches.length === 1 || isFatalBatchError(batchErr)) {
+            throw batchErr;
+          }
+          lastBatchError = batchErr;
+          setProgressNote(
+            `Batch ${step.batchIndex + 1}/${batches.length} returned malformed output — continuing remaining batches...`
+          );
         }
         setProgressPct(Math.round(((step.batchIndex + 1) / batches.length) * 100));
+      }
+
+      if (collectedPayloads.length === 0 && lastBatchError) {
+        throw lastBatchError;
       }
 
       const targetFreshQuiz = batches.reduce((sum, b) => sum + b.quizCount, 0);
@@ -400,8 +423,9 @@ ${sourceText.slice(0, 60000)}`;
               extraPayload = res.payload;
               finalModelLabel = res.modelUsed;
             }
-            collectedPayloads.push(extraPayload);
-            for (const q of extraPayload.quiz ?? []) {
+            const safeExtra = sanitizeGeneratedDeckPayload(extraPayload);
+            collectedPayloads.push(safeExtra);
+            for (const q of Array.isArray(safeExtra.quiz) ? safeExtra.quiz : []) {
               if (q.prompt) avoidPrompts.push(q.prompt);
             }
           } catch {

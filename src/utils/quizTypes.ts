@@ -216,6 +216,61 @@ function canonicalizeQuizType(rawType?: string): QuizQuestionType {
   return 'mcq';
 }
 
+function coerceStringList(value: unknown): string[] {
+  if (Array.isArray(value)) {
+    return value.map((v) => String(v ?? '').trim()).filter(Boolean);
+  }
+  if (typeof value === 'string') {
+    const clean = value.trim();
+    return clean ? [clean] : [];
+  }
+  if (value && typeof value === 'object') {
+    return Object.values(value as Record<string, unknown>)
+      .map((v) => (typeof v === 'string' || typeof v === 'number' ? String(v).trim() : ''))
+      .filter(Boolean);
+  }
+  return [];
+}
+
+function coerceMatchingPairs(value: unknown): QuizMatchingPair[] {
+  if (Array.isArray(value)) {
+    return value
+      .map((p) => {
+        if (!p || typeof p !== 'object') return { prompt: '', match: '' };
+        const rec = p as Record<string, unknown>;
+        return {
+          prompt: String(rec.prompt ?? rec.term ?? rec.left ?? '').trim(),
+          match: String(rec.match ?? rec.definition ?? rec.right ?? '').trim(),
+        };
+      })
+      .filter((p) => p.prompt.length > 0 && p.match.length > 0)
+      .slice(0, 6);
+  }
+  if (value && typeof value === 'object') {
+    const rec = value as Record<string, unknown>;
+    // Single pair object { prompt, match }
+    if ('prompt' in rec && 'match' in rec) {
+      const prompt = String(rec.prompt ?? '').trim();
+      const match = String(rec.match ?? '').trim();
+      return prompt && match ? [{ prompt, match }] : [];
+    }
+    // Keyed dictionary: either { "Term": "Definition" } or { "1": { prompt, match } }
+    const pairs: QuizMatchingPair[] = [];
+    for (const [key, val] of Object.entries(rec)) {
+      if (typeof val === 'string' && key.trim() && val.trim()) {
+        pairs.push({ prompt: key.trim(), match: val.trim() });
+      } else if (val && typeof val === 'object') {
+        const inner = val as Record<string, unknown>;
+        const prompt = String(inner.prompt ?? inner.term ?? inner.left ?? '').trim();
+        const match = String(inner.match ?? inner.definition ?? inner.right ?? '').trim();
+        if (prompt && match) pairs.push({ prompt, match });
+      }
+    }
+    return pairs.slice(0, 6);
+  }
+  return [];
+}
+
 export function normalizeQuizQuestion(
   q: RawQuizQuestionInput,
   id: string,
@@ -224,23 +279,25 @@ export function normalizeQuizQuestion(
   sourceFiles: DeckSourceFileRef[] = [],
   preferredMcqOptionCount?: number
 ): QuizQuestion {
-  const resolvedType = canonicalizeQuizType(q.type);
-  const prompt = (q.prompt ?? '').trim() || 'Review question';
-  const explanation = (q.explanation ?? '').trim() || 'Review the linked study concept.';
+  const safeQ = q && typeof q === 'object' ? q : {};
+  const resolvedType = canonicalizeQuizType(safeQ.type);
+  const prompt = String(safeQ.prompt ?? '').trim() || 'Review question';
+  const explanation = String(safeQ.explanation ?? '').trim() || 'Review the linked study concept.';
   const conceptId =
-    q.conceptId && conceptIdSet.has(q.conceptId) ? q.conceptId : fallbackConceptId;
-  const source = resolveItemCitation(q.source, sourceFiles);
-  const starred = Boolean(q.starred);
+    safeQ.conceptId && conceptIdSet.has(safeQ.conceptId) ? safeQ.conceptId : fallbackConceptId;
+  const source = resolveItemCitation(safeQ.source, sourceFiles);
+  const starred = Boolean(safeQ.starred);
+  const acceptedList = coerceStringList(safeQ.acceptedAnswers);
 
   // 1. True / False
   if (resolvedType === 'true-false') {
     let correctBoolean = true;
-    if (typeof q.correctBoolean === 'boolean') {
-      correctBoolean = q.correctBoolean;
-    } else if (typeof q.correctIndex === 'number') {
-      correctBoolean = q.correctIndex === 0;
-    } else if (Array.isArray(q.acceptedAnswers) && q.acceptedAnswers.length > 0) {
-      correctBoolean = q.acceptedAnswers[0].trim().toLowerCase() !== 'false';
+    if (typeof safeQ.correctBoolean === 'boolean') {
+      correctBoolean = safeQ.correctBoolean;
+    } else if (typeof safeQ.correctIndex === 'number') {
+      correctBoolean = safeQ.correctIndex === 0;
+    } else if (acceptedList.length > 0) {
+      correctBoolean = acceptedList[0].trim().toLowerCase() !== 'false';
     }
     return {
       id,
@@ -256,13 +313,7 @@ export function normalizeQuizQuestion(
 
   // 2. Matching
   if (resolvedType === 'matching') {
-    const validPairs: QuizMatchingPair[] = (q.matchingPairs ?? [])
-      .map((p) => ({
-        prompt: String(p?.prompt ?? '').trim(),
-        match: String(p?.match ?? '').trim(),
-      }))
-      .filter((p) => p.prompt.length > 0 && p.match.length > 0)
-      .slice(0, 6);
+    const validPairs = coerceMatchingPairs(safeQ.matchingPairs);
 
     if (validPairs.length >= 2) {
       return {
@@ -281,7 +332,7 @@ export function normalizeQuizQuestion(
       id,
       type: 'short-answer',
       prompt,
-      rubric: q.rubric?.trim() || explanation,
+      rubric: String(safeQ.rubric ?? '').trim() || explanation,
       explanation,
       conceptId,
       source,
@@ -291,14 +342,12 @@ export function normalizeQuizQuestion(
 
   // 3. Fill in the Blank
   if (resolvedType === 'fill-blank') {
-    const accepted = (q.acceptedAnswers ?? [])
-      .map((a) => String(a ?? '').trim())
-      .filter(Boolean);
+    const rubricText = String(safeQ.rubric ?? '').trim();
     const fallbackAccepted =
-      accepted.length > 0
-        ? accepted
-        : q.rubric?.trim()
-          ? [q.rubric.trim()]
+      acceptedList.length > 0
+        ? acceptedList
+        : rubricText
+          ? [rubricText]
           : ['Review explanation'];
 
     return {
@@ -306,7 +355,7 @@ export function normalizeQuizQuestion(
       type: 'fill-blank',
       prompt: prompt.includes('____') ? prompt : `${prompt} (Fill in: ____)`,
       acceptedAnswers: fallbackAccepted,
-      rubric: q.rubric?.trim() || fallbackAccepted.join(', '),
+      rubric: rubricText || fallbackAccepted.join(', '),
       explanation,
       conceptId,
       source,
@@ -316,15 +365,12 @@ export function normalizeQuizQuestion(
 
   // 4. Short Answer / Long Answer
   if (resolvedType === 'short-answer' || resolvedType === 'long-answer') {
-    const accepted = (q.acceptedAnswers ?? [])
-      .map((a) => String(a ?? '').trim())
-      .filter(Boolean);
     return {
       id,
       type: resolvedType,
       prompt,
-      rubric: q.rubric?.trim() || explanation,
-      acceptedAnswers: accepted.length > 0 ? accepted : undefined,
+      rubric: String(safeQ.rubric ?? '').trim() || explanation,
+      acceptedAnswers: acceptedList.length > 0 ? acceptedList : undefined,
       explanation,
       conceptId,
       source,
@@ -333,16 +379,14 @@ export function normalizeQuizQuestion(
   }
 
   // 5. Multiple Choice (default when options >= 2)
-  const rawOptions = Array.isArray(q.options)
-    ? q.options.map((o) => String(o ?? '').trim()).filter(Boolean)
-    : [];
+  const rawOptions = coerceStringList(safeQ.options);
 
   if (rawOptions.length >= 2) {
     const rawIdx =
-      typeof q.correctIndex === 'number'
-        ? q.correctIndex
-        : typeof q.correctOptionIndex === 'number'
-          ? q.correctOptionIndex
+      typeof safeQ.correctIndex === 'number'
+        ? safeQ.correctIndex
+        : typeof safeQ.correctOptionIndex === 'number'
+          ? safeQ.correctOptionIndex
           : 0;
     let options = rawOptions;
     let correctIndex = Math.min(Math.max(0, Math.round(rawIdx)), options.length - 1);

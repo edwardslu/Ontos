@@ -220,3 +220,57 @@ test('buildDeckQuizRegenerationContext builds grounded study text from flashcard
   assert.match(context, /Randomized election timeouts/);
   assert.match(context, /Focus on fault tolerance/);
 });
+
+test('normalizeQuizQuestion safely coerces non-array matchingPairs, acceptedAnswers, and options', () => {
+  const concepts = new Set(['c1']);
+
+  const dictMatching = normalizeQuizQuestion(
+    {
+      type: 'matching',
+      prompt: 'Match POSIX syscalls',
+      matchingPairs: {
+        fork: 'Creates a child process',
+        execve: 'Replaces current process image',
+      } as unknown as Array<{ prompt?: string; match?: string }>,
+      explanation: 'Process lifecycle calls.',
+      conceptId: 'c1',
+    },
+    'q-dict-match',
+    'c1',
+    concepts
+  );
+  assert.equal(dictMatching.type, 'matching');
+  assert.equal(dictMatching.matchingPairs?.length, 2);
+
+  const stringAccepted = normalizeQuizQuestion(
+    {
+      type: 'fill-blank',
+      prompt: 'A ____ prevents concurrent access to a critical section.',
+      acceptedAnswers: 'mutex' as unknown as string[],
+      explanation: 'Mutual exclusion lock.',
+      conceptId: 'c1',
+    },
+    'q-str-fill',
+    'c1',
+    concepts
+  );
+  assert.equal(stringAccepted.type, 'fill-blank');
+  assert.deepEqual(stringAccepted.acceptedAnswers, ['mutex']);
+
+  const dictOptions = normalizeQuizQuestion(
+    {
+      type: 'mcq',
+      prompt: 'Which system call blocks until a child changes state?',
+      options: { A: 'waitpid', B: 'pipe', C: 'dup2' } as unknown as string[],
+      correctIndex: 0,
+      explanation: 'waitpid waits for child state changes.',
+      conceptId: 'c1',
+    },
+    'q-dict-mcq',
+    'c1',
+    concepts
+  );
+  assert.equal(dictOptions.type, 'mcq');
+  assert.deepEqual(dictOptions.options, ['waitpid', 'pipe', 'dup2']);
+});
+
