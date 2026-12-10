@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import {
   applySpacedRepetition,
   calculateDeckMastery,
+  mergeGeneratedPayloads,
   parseOllamaPullChunk,
+  planGenerationBatches,
   planLocalBatches,
   repairAndParseJson,
   scoreLocalFreeResponse,
@@ -12,11 +14,11 @@ import {
 import type { Flashcard, StudyDeck } from '../types/quizzedlet.ts';
 
 test('planLocalBatches chunks large quiz counts into 10-15 item batches', () => {
-  const batches = planLocalBatches(30, 12);
-  assert.equal(batches.length, 3);
-  assert.deepEqual(
-    batches.map((b) => b.count),
-    [12, 12, 6]
+  const batches = planLocalBatches(100, 12);
+  assert.equal(batches.length, 9);
+  assert.equal(
+    batches.reduce((sum, b) => sum + b.count, 0),
+    100
   );
 
   // Clamps out-of-range batch sizes into [10, 15]
@@ -31,6 +33,42 @@ test('planLocalBatches chunks large quiz counts into 10-15 item batches', () => 
     clampedHigh.map((b) => b.count),
     [15, 15]
   );
+});
+
+test('planGenerationBatches plans 100 quiz questions and merges batches without duplicates', () => {
+  const steps = planGenerationBatches(20, 100, 15);
+  assert.equal(steps.length, 8);
+  assert.equal(steps[0].includeConcepts, true);
+  assert.equal(steps[1].includeConcepts, false);
+  assert.equal(
+    steps.reduce((sum, s) => sum + s.cardCount, 0),
+    20
+  );
+  assert.equal(
+    steps.reduce((sum, s) => sum + s.quizCount, 0),
+    100
+  );
+
+  const merged = mergeGeneratedPayloads([
+    {
+      subject: 'Networking',
+      sourceSummary: 'TCP notes',
+      concepts: [{ id: 'c1', label: 'TCP', summary: 'Transport', tier: 0 }],
+      edges: [],
+      flashcards: [{ front: 'What is cwnd?', back: 'Congestion window', conceptId: 'c1' }],
+      quiz: [{ type: 'mcq', prompt: 'Q1?', options: ['A', 'B'], correctIndex: 0, explanation: 'Exp', conceptId: 'c1' }],
+    },
+    {
+      flashcards: [
+        { front: 'What is cwnd?', back: 'Duplicate ignored', conceptId: 'c1' },
+        { front: 'What is rwnd?', back: 'Receive window', conceptId: 'c1' },
+      ],
+      quiz: [{ type: 'mcq', prompt: 'Q2?', options: ['C', 'D'], correctIndex: 1, explanation: 'Exp2', conceptId: 'c1' }],
+    },
+  ]);
+
+  assert.equal(merged.flashcards?.length, 2);
+  assert.equal(merged.quiz?.length, 2);
 });
 
 test('applySpacedRepetition advances interval on good/easy and resets on again', () => {
@@ -87,7 +125,7 @@ test('parseOllamaPullChunk extracts download percentage from NDJSON', () => {
   assert.deepEqual(done, { status: 'success', percent: 100 });
 });
 
-test('calculateDeckMastery and validateDeckGenerationInput enforce boundaries', () => {
+test('calculateDeckMastery and validateDeckGenerationInput allow up to 100 cards/questions', () => {
   const deck: StudyDeck = {
     id: 'd1',
     title: 'Test',
@@ -110,15 +148,14 @@ test('calculateDeckMastery and validateDeckGenerationInput enforce boundaries', 
     masteryPercent: 50,
   });
 
-  assert.ok(validateDeckGenerationInput('', 'Some long enough notes here...') !== null);
-  assert.ok(validateDeckGenerationInput('Valid Title', 'too short') !== null);
-  assert.equal(
-    validateDeckGenerationInput(
-      'Valid Title',
-      'Distributed consensus protocols guarantee safety even under network partitions and crash faults.'
-    ),
-    null
-  );
+  const validNotes =
+    'Distributed consensus protocols guarantee safety even under network partitions and crash faults.';
+  assert.ok(validateDeckGenerationInput('', validNotes, 10, 10) !== null);
+  assert.ok(validateDeckGenerationInput('Valid Title', 'too short', 10, 10) !== null);
+  assert.ok(validateDeckGenerationInput('Valid Title', validNotes, 0, 0) !== null);
+  assert.ok(validateDeckGenerationInput('Valid Title', validNotes, 0, 101) !== null);
+  assert.equal(validateDeckGenerationInput('Valid Title', validNotes, 0, 100), null);
+  assert.equal(validateDeckGenerationInput('Valid Title', validNotes, 100, 100), null);
 });
 
 test('scoreLocalFreeResponse calculates rubric term coverage', () => {

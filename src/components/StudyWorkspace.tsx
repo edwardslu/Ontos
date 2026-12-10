@@ -64,6 +64,9 @@ export function StudyWorkspace({
   const [freeGrades, setFreeGrades] = useState<
     Record<string, { scorePct: number; feedback: string; missingPoints: string[]; grader: string }>
   >({});
+  const [quizFilter, setQuizFilter] = useState<'all' | 'unanswered' | 'incorrect'>('all');
+  const [quizPage, setQuizPage] = useState(0);
+  const QUIZ_PAGE_SIZE = 10;
 
   // Concept graph state
   const [selectedConceptId, setSelectedConceptId] = useState<string | null>(null);
@@ -72,7 +75,12 @@ export function StudyWorkspace({
   useEffect(() => {
     setCardIndex(0);
     setFlipped(false);
+    setQuizPage(0);
+    setQuizFilter('all');
     setSelectedConceptId(activeDeck?.concepts[0]?.id ?? null);
+    if (activeDeck && activeDeck.flashcards.length === 0 && activeDeck.quiz.length > 0) {
+      setTab('quiz');
+    }
   }, [activeDeck?.id]);
 
   // Keyboard shortcuts for flashcard review
@@ -439,150 +447,248 @@ export function StudyWorkspace({
         )}
 
         {/* TAB 2: QUIZ */}
-        {tab === 'quiz' && (
-          <div className="mt-6 max-w-3xl space-y-6">
-            {activeDeck.quiz.map((q, idx) => {
-              if (q.type === 'mcq' && q.options) {
-                const chosen = selectedOptions[q.id];
-                const answered = chosen !== undefined;
-                const isCorrect = chosen === q.correctIndex;
+        {tab === 'quiz' && (() => {
+          const filteredQuiz = activeDeck.quiz
+            .map((q, originalIdx) => ({ q, originalIdx }))
+            .filter(({ q }) => {
+              if (quizFilter === 'unanswered') {
+                return q.type === 'mcq' ? selectedOptions[q.id] === undefined : !freeGrades[q.id];
+              }
+              if (quizFilter === 'incorrect') {
+                return q.type === 'mcq'
+                  ? selectedOptions[q.id] !== undefined && selectedOptions[q.id] !== q.correctIndex
+                  : Boolean(freeGrades[q.id] && freeGrades[q.id].scorePct < 70);
+              }
+              return true;
+            });
 
+          const totalPages = Math.max(1, Math.ceil(filteredQuiz.length / QUIZ_PAGE_SIZE));
+          const safePage = Math.min(quizPage, totalPages - 1);
+          const pageItems = filteredQuiz.slice(
+            safePage * QUIZ_PAGE_SIZE,
+            safePage * QUIZ_PAGE_SIZE + QUIZ_PAGE_SIZE
+          );
+
+          return (
+            <div className="mt-6 max-w-3xl space-y-5">
+              {/* Filter, Pagination & Reset Bar */}
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="inline-flex items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-900">
+                  {(
+                    [
+                      { id: 'all', label: `All (${activeDeck.quiz.length})` },
+                      { id: 'unanswered', label: 'Unanswered' },
+                      { id: 'incorrect', label: 'Needs Review' },
+                    ] as const
+                  ).map((btn) => (
+                    <button
+                      key={btn.id}
+                      type="button"
+                      onClick={() => {
+                        setQuizFilter(btn.id);
+                        setQuizPage(0);
+                      }}
+                      className={`rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                        quizFilter === btn.id
+                          ? 'bg-white text-slate-950 shadow-xs dark:bg-slate-800 dark:text-white'
+                          : 'text-slate-600 hover:text-slate-950 dark:text-slate-400 dark:hover:text-white'
+                      }`}
+                    >
+                      {btn.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="flex items-center gap-3">
+                  {totalPages > 1 && (
+                    <div className="flex items-center gap-1.5 font-mono text-xs tabular-nums text-slate-600 dark:text-slate-400">
+                      <button
+                        type="button"
+                        disabled={safePage === 0}
+                        onClick={() => setQuizPage((p) => Math.max(0, p - 1))}
+                        className="rounded-md border border-slate-200 px-2 py-1 hover:bg-slate-100 disabled:opacity-40 dark:border-slate-800 dark:hover:bg-slate-900"
+                      >
+                        Prev
+                      </button>
+                      <span>
+                        Page {safePage + 1} / {totalPages}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={safePage >= totalPages - 1}
+                        onClick={() => setQuizPage((p) => Math.min(totalPages - 1, p + 1))}
+                        className="rounded-md border border-slate-200 px-2 py-1 hover:bg-slate-100 disabled:opacity-40 dark:border-slate-800 dark:hover:bg-slate-900"
+                      >
+                        Next
+                      </button>
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedOptions({});
+                      setFreeResponses({});
+                      setFreeGrades({});
+                      setQuizFilter('all');
+                      setQuizPage(0);
+                    }}
+                    className="text-xs font-medium text-slate-600 hover:text-slate-950 dark:text-slate-400 dark:hover:text-white"
+                  >
+                    Reset Quiz
+                  </button>
+                </div>
+              </div>
+
+              {pageItems.length === 0 && (
+                <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
+                  No quiz questions match this filter.
+                </div>
+              )}
+
+              {pageItems.map(({ q, originalIdx: idx }) => {
+                if (q.type === 'mcq' && q.options) {
+                  const chosen = selectedOptions[q.id];
+                  const answered = chosen !== undefined;
+                  const isCorrect = chosen === q.correctIndex;
+
+                  return (
+                    <article
+                      key={q.id}
+                      className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900"
+                    >
+                      <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                        Question {idx + 1} of {activeDeck.quiz.length} · Multiple Choice
+                      </div>
+                      <h2 className="mt-1.5 text-base font-semibold text-slate-950 dark:text-white">
+                        {q.prompt}
+                      </h2>
+
+                      <div className="mt-4 space-y-2">
+                        {q.options.map((opt, optIdx) => {
+                          const selected = chosen === optIdx;
+                          const rightOpt = answered && optIdx === q.correctIndex;
+                          const wrongOpt = answered && selected && optIdx !== q.correctIndex;
+
+                          let styleClass =
+                            'border-slate-200 bg-slate-50/50 text-slate-800 hover:border-slate-300 dark:border-slate-800 dark:bg-slate-950/50 dark:text-slate-200 dark:hover:border-slate-700';
+                          if (rightOpt) {
+                            styleClass =
+                              'border-emerald-500 bg-emerald-50/80 text-emerald-950 dark:border-emerald-600 dark:bg-emerald-950/40 dark:text-emerald-200';
+                          } else if (wrongOpt) {
+                            styleClass =
+                              'border-red-500 bg-red-50/80 text-red-950 dark:border-red-600 dark:bg-red-950/40 dark:text-red-200';
+                          }
+
+                          return (
+                            <button
+                              key={optIdx}
+                              type="button"
+                              onClick={() =>
+                                setSelectedOptions((prev) => ({ ...prev, [q.id]: optIdx }))
+                              }
+                              className={`flex w-full items-center justify-between rounded-lg border px-4 py-3 text-left text-sm transition-colors ${styleClass}`}
+                            >
+                              <span>{opt}</span>
+                              {rightOpt && (
+                                <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+                                  <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                                  Correct
+                                </span>
+                              )}
+                              {wrongOpt && (
+                                <span className="inline-flex items-center gap-1 text-xs font-semibold text-red-700 dark:text-red-400">
+                                  <XCircle className="h-4 w-4" aria-hidden="true" />
+                                  Incorrect
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      {answered && (
+                        <div className="mt-4 border-t border-slate-100 pt-3 text-sm text-slate-600 dark:border-slate-800 dark:text-slate-300">
+                          <span className="font-semibold text-slate-900 dark:text-white">
+                            {isCorrect ? 'Correct: ' : 'Explanation: '}
+                          </span>
+                          {q.explanation}
+                        </div>
+                      )}
+                    </article>
+                  );
+                }
+
+                // Free-response item
+                const grade = freeGrades[q.id];
+                const isGrading = gradingQuestionId === q.id;
                 return (
                   <article
                     key={q.id}
                     className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900"
                   >
                     <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                      Question {idx + 1} · Multiple Choice
+                      Question {idx + 1} of {activeDeck.quiz.length} · Free-Response Rubric
                     </div>
                     <h2 className="mt-1.5 text-base font-semibold text-slate-950 dark:text-white">
                       {q.prompt}
                     </h2>
 
-                    <div className="mt-4 space-y-2">
-                      {q.options.map((opt, optIdx) => {
-                        const selected = chosen === optIdx;
-                        const rightOpt = answered && optIdx === q.correctIndex;
-                        const wrongOpt = answered && selected && optIdx !== q.correctIndex;
+                    <label htmlFor={`free-${q.id}`} className="sr-only">
+                      Your response for question {idx + 1}
+                    </label>
+                    <textarea
+                      id={`free-${q.id}`}
+                      rows={3}
+                      value={freeResponses[q.id] ?? ''}
+                      onChange={(e) =>
+                        setFreeResponses((prev) => ({ ...prev, [q.id]: e.target.value }))
+                      }
+                      placeholder="Write your concise explanation..."
+                      className="mt-4 w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    />
 
-                        let styleClass =
-                          'border-slate-200 bg-slate-50/50 text-slate-800 hover:border-slate-300 dark:border-slate-800 dark:bg-slate-950/50 dark:text-slate-200 dark:hover:border-slate-700';
-                        if (rightOpt) {
-                          styleClass =
-                            'border-emerald-500 bg-emerald-50/80 text-emerald-950 dark:border-emerald-600 dark:bg-emerald-950/40 dark:text-emerald-200';
-                        } else if (wrongOpt) {
-                          styleClass =
-                            'border-red-500 bg-red-50/80 text-red-950 dark:border-red-600 dark:bg-red-950/40 dark:text-red-200';
+                    <div className="mt-3 flex items-center justify-between gap-3">
+                      <span className="text-xs text-slate-500 dark:text-slate-400">
+                        Graded via {settings.provider === 'cloud' ? 'Gemini 4 Hydrogen' : 'Local Rubric Evaluator'}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={isGrading || (freeResponses[q.id] ?? '').trim().length < 3}
+                        onClick={() =>
+                          handleGradeFreeResponse(q.id, q.prompt, q.rubric ?? q.explanation)
                         }
-
-                        return (
-                          <button
-                            key={optIdx}
-                            type="button"
-                            onClick={() =>
-                              setSelectedOptions((prev) => ({ ...prev, [q.id]: optIdx }))
-                            }
-                            className={`flex w-full items-center justify-between rounded-lg border px-4 py-3 text-left text-sm transition-colors ${styleClass}`}
-                          >
-                            <span>{opt}</span>
-                            {rightOpt && (
-                              <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 dark:text-emerald-400">
-                                <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
-                                Correct
-                              </span>
-                            )}
-                            {wrongOpt && (
-                              <span className="inline-flex items-center gap-1 text-xs font-semibold text-red-700 dark:text-red-400">
-                                <XCircle className="h-4 w-4" aria-hidden="true" />
-                                Incorrect
-                              </span>
-                            )}
-                          </button>
-                        );
-                      })}
+                        className="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-xs font-medium text-white hover:bg-blue-800 disabled:opacity-50 dark:bg-blue-600 dark:hover:bg-blue-500"
+                      >
+                        {isGrading && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                        <span>{isGrading ? 'Grading...' : 'Grade Answer'}</span>
+                      </button>
                     </div>
 
-                    {answered && (
-                      <div className="mt-4 border-t border-slate-100 pt-3 text-sm text-slate-600 dark:border-slate-800 dark:text-slate-300">
-                        <span className="font-semibold text-slate-900 dark:text-white">
-                          {isCorrect ? 'Correct: ' : 'Explanation: '}
-                        </span>
-                        {q.explanation}
+                    {grade && (
+                      <div className="mt-4 border-t border-slate-100 pt-4 text-sm dark:border-slate-800">
+                        <div className="flex items-center justify-between">
+                          <span className="font-semibold text-slate-950 dark:text-white">
+                            Rubric Score: <span className="font-mono tabular-nums">{grade.scorePct}%</span>
+                          </span>
+                          <span className="text-xs text-slate-500 dark:text-slate-400">
+                            {grade.grader}
+                          </span>
+                        </div>
+                        <p className="mt-1.5 text-slate-600 dark:text-slate-300">{grade.feedback}</p>
+                        {grade.missingPoints.length > 0 && (
+                          <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">
+                            Review terms: {grade.missingPoints.join(' · ')}
+                          </p>
+                        )}
                       </div>
                     )}
                   </article>
                 );
-              }
-
-              // Free-response item
-              const grade = freeGrades[q.id];
-              const isGrading = gradingQuestionId === q.id;
-              return (
-                <article
-                  key={q.id}
-                  className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900"
-                >
-                  <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                    Question {idx + 1} · Free-Response Rubric
-                  </div>
-                  <h2 className="mt-1.5 text-base font-semibold text-slate-950 dark:text-white">
-                    {q.prompt}
-                  </h2>
-
-                  <label htmlFor={`free-${q.id}`} className="sr-only">
-                    Your response for question {idx + 1}
-                  </label>
-                  <textarea
-                    id={`free-${q.id}`}
-                    rows={3}
-                    value={freeResponses[q.id] ?? ''}
-                    onChange={(e) =>
-                      setFreeResponses((prev) => ({ ...prev, [q.id]: e.target.value }))
-                    }
-                    placeholder="Write your concise explanation..."
-                    className="mt-4 w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-                  />
-
-                  <div className="mt-3 flex items-center justify-between gap-3">
-                    <span className="text-xs text-slate-500 dark:text-slate-400">
-                      Graded via {settings.provider === 'cloud' ? 'Gemini 4 Hydrogen' : 'Local Rubric Evaluator'}
-                    </span>
-                    <button
-                      type="button"
-                      disabled={isGrading || (freeResponses[q.id] ?? '').trim().length < 3}
-                      onClick={() =>
-                        handleGradeFreeResponse(q.id, q.prompt, q.rubric ?? q.explanation)
-                      }
-                      className="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-xs font-medium text-white hover:bg-blue-800 disabled:opacity-50 dark:bg-blue-600 dark:hover:bg-blue-500"
-                    >
-                      {isGrading && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                      <span>{isGrading ? 'Grading...' : 'Grade Answer'}</span>
-                    </button>
-                  </div>
-
-                  {grade && (
-                    <div className="mt-4 border-t border-slate-100 pt-4 text-sm dark:border-slate-800">
-                      <div className="flex items-center justify-between">
-                        <span className="font-semibold text-slate-950 dark:text-white">
-                          Rubric Score: <span className="font-mono tabular-nums">{grade.scorePct}%</span>
-                        </span>
-                        <span className="text-xs text-slate-500 dark:text-slate-400">
-                          {grade.grader}
-                        </span>
-                      </div>
-                      <p className="mt-1.5 text-slate-600 dark:text-slate-300">{grade.feedback}</p>
-                      {grade.missingPoints.length > 0 && (
-                        <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">
-                          Review terms: {grade.missingPoints.join(' · ')}
-                        </p>
-                      )}
-                    </div>
-                  )}
-                </article>
-              );
-            })}
-          </div>
-        )}
+              })}
+            </div>
+          );
+        })()}
 
         {/* TAB 3: CONCEPT DEPENDENCY GRAPH */}
         {tab === 'graph' && (

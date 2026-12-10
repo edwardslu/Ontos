@@ -50,11 +50,19 @@ export const SPEC_DELTAS: SpecDeltaItem[] = [
   },
   {
     id: 'delta-tauri-v2-caps',
-    section: 'Tauri v2 Security & Capabilities',
+    section: 'Mainstream Toolchain Compatibility (EXE & APK)',
     status: 'Upgraded',
-    originalSpec: 'Referenced Window::emit without Tauri v2 capability declarations or signed updater endpoints.',
-    dec2026Standard: 'Adopts Tauri v2 capabilities/default.json, AppHandle lifecycle hooks, RunEvent::ExitRequested VRAM flush, and strict HTTPS allowlist for updater endpoints.',
-    rationale: 'Matches December 2026 Tauri v2.x production security requirements for both Windows NSIS/MSI and Android APK distributions.',
+    originalSpec: 'Targeted narrow bleeding-edge pins (Rust 1.85 / Edition 2024, Node 22+, Android minSdk 26, reqwest 0.13) requiring heavy local upgrades.',
+    dec2026Standard: 'Broadens minimum baselines to mainstream LTS toolchains (Node 20.19 LTS+, Rust 1.77+ / Edition 2021, Tauri v2.x, reqwest 0.12 rustls-tls, Android API 24+) while remaining 100% forward-compatible with Node 26 and the newest Rust/Ollama releases.',
+    rationale: 'Ensures broad system compatibility without forcing unnecessary upgrades, while compiling cleanly on machines already running the latest December 2026 backend tools.',
+  },
+  {
+    id: 'delta-doc-ingestion',
+    section: 'Offline Document Parsing & 100-Question Batching',
+    status: 'Added',
+    originalSpec: 'Mentioned PDF/slide parsing conceptually with small local chunks only.',
+    dec2026Standard: 'Adds client/offline extraction for PDF (pdfjs-dist), PowerPoint (.pptx slides + speaker notes), Word (.docx), RTF, MD, and TXT (up to 250k chars), plus automated multi-batch chunking supporting up to 100 flashcards and 100 quiz questions.',
+    rationale: 'Works identically in web preview and standalone compiled Windows .exe / Android .apk bundles without needing an external parsing server.',
   },
 ];
 

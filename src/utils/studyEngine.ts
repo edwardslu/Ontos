@@ -1,10 +1,39 @@
 import type { Flashcard, MasteryRating, QuizQuestion, StudyDeck } from '../types/quizzedlet.ts';
 
+export const MAX_FLASHCARDS = 100;
+export const MAX_QUIZ_QUESTIONS = 100;
+export const MAX_SOURCE_CHARS = 250_000;
+
 export interface BatchPlan {
   batchIndex: number;
   count: number;
   startNumber: number;
   endNumber: number;
+}
+
+export interface GenerationBatchStep {
+  batchIndex: number;
+  totalBatches: number;
+  cardCount: number;
+  quizCount: number;
+  includeConcepts: boolean;
+}
+
+export interface RawGeneratedDeckPayload {
+  subject?: string;
+  sourceSummary?: string;
+  flashcards?: Array<{ front: string; back: string; conceptId?: string }>;
+  quiz?: Array<{
+    type?: 'mcq' | 'free-response';
+    prompt: string;
+    options?: string[];
+    correctIndex?: number;
+    rubric?: string;
+    explanation: string;
+    conceptId?: string;
+  }>;
+  concepts?: Array<{ id?: string; label: string; summary: string; tier?: number }>;
+  edges?: Array<{ from: string; to: string; relation: string }>;
 }
 
 /**
@@ -34,6 +63,100 @@ export function planLocalBatches(totalItems: number, maxBatchSize = 12): BatchPl
   }
 
   return batches;
+}
+
+/**
+ * Plans multi-batch generation steps for up to 100 flashcards + 100 quiz questions.
+ * Keeps every request within a reliable JSON schema size (10-15 locally, 15-20 on cloud).
+ */
+export function planGenerationBatches(
+  totalCards: number,
+  totalQuiz: number,
+  maxItemsPerBatch = 15
+): GenerationBatchStep[] {
+  let remainingCards = Math.min(MAX_FLASHCARDS, Math.max(0, Math.floor(totalCards)));
+  let remainingQuiz = Math.min(MAX_QUIZ_QUESTIONS, Math.max(0, Math.floor(totalQuiz)));
+  const batchCap = Math.min(25, Math.max(5, Math.floor(maxItemsPerBatch)));
+
+  if (remainingCards === 0 && remainingQuiz === 0) return [];
+
+  const rawSteps: Array<{ cardCount: number; quizCount: number }> = [];
+
+  while (remainingCards > 0 || remainingQuiz > 0) {
+    let cardsThisBatch = 0;
+    let quizThisBatch = 0;
+
+    if (remainingCards > 0 && remainingQuiz > 0) {
+      // Split budget proportionally across cards and quiz items in each batch
+      const totalRem = remainingCards + remainingQuiz;
+      const budget = Math.min(batchCap, totalRem);
+      cardsThisBatch = Math.min(
+        remainingCards,
+        Math.max(1, Math.round((remainingCards / totalRem) * budget))
+      );
+      quizThisBatch = Math.min(remainingQuiz, budget - cardsThisBatch);
+      if (quizThisBatch === 0 && remainingQuiz > 0 && cardsThisBatch > 1) {
+        cardsThisBatch -= 1;
+        quizThisBatch = 1;
+      }
+    } else if (remainingCards > 0) {
+      cardsThisBatch = Math.min(batchCap, remainingCards);
+    } else {
+      quizThisBatch = Math.min(batchCap, remainingQuiz);
+    }
+
+    rawSteps.push({ cardCount: cardsThisBatch, quizCount: quizThisBatch });
+    remainingCards -= cardsThisBatch;
+    remainingQuiz -= quizThisBatch;
+  }
+
+  return rawSteps.map((step, idx) => ({
+    batchIndex: idx,
+    totalBatches: rawSteps.length,
+    cardCount: step.cardCount,
+    quizCount: step.quizCount,
+    includeConcepts: idx === 0,
+  }));
+}
+
+/**
+ * Merges multiple chunked deck generation responses into a single deduplicated payload.
+ */
+export function mergeGeneratedPayloads(
+  payloads: RawGeneratedDeckPayload[]
+): RawGeneratedDeckPayload {
+  const first = payloads[0] ?? {};
+  const seenCardFronts = new Set<string>();
+  const seenQuizPrompts = new Set<string>();
+
+  const flashcards: NonNullable<RawGeneratedDeckPayload['flashcards']> = [];
+  const quiz: NonNullable<RawGeneratedDeckPayload['quiz']> = [];
+
+  for (const part of payloads) {
+    for (const fc of part.flashcards ?? []) {
+      const key = fc.front.trim().toLowerCase();
+      if (key && !seenCardFronts.has(key)) {
+        seenCardFronts.add(key);
+        flashcards.push(fc);
+      }
+    }
+    for (const q of part.quiz ?? []) {
+      const key = q.prompt.trim().toLowerCase();
+      if (key && !seenQuizPrompts.has(key)) {
+        seenQuizPrompts.add(key);
+        quiz.push(q);
+      }
+    }
+  }
+
+  return {
+    subject: first.subject,
+    sourceSummary: first.sourceSummary,
+    concepts: first.concepts ?? [],
+    edges: first.edges ?? [],
+    flashcards,
+    quiz,
+  };
 }
 
 /**
@@ -218,7 +341,12 @@ export function parseOllamaPullChunk(ndjsonLine: string): {
   }
 }
 
-export function validateDeckGenerationInput(title: string, notes: string): string | null {
+export function validateDeckGenerationInput(
+  title: string,
+  notes: string,
+  cardCount = 10,
+  quizCount = 10
+): string | null {
   if (!title.trim()) {
     return 'Enter a deck title before generating study material.';
   }
@@ -226,38 +354,32 @@ export function validateDeckGenerationInput(title: string, notes: string): strin
     return 'Deck title must be 120 characters or fewer.';
   }
   if (notes.trim().length < 40) {
-    return 'Paste at least 40 characters of lecture notes or source text so the model has concrete material.';
+    return 'Paste at least 40 characters of notes or upload a PDF, PPTX, DOCX, or text document.';
   }
-  if (notes.length > 40000) {
-    return 'Source notes exceed the 40,000-character single-request limit. Split into smaller sections.';
+  if (notes.length > MAX_SOURCE_CHARS) {
+    return `Source material exceeds the ${MAX_SOURCE_CHARS.toLocaleString()}-character limit. Remove extra pages or split into two decks.`;
+  }
+  if (!Number.isFinite(cardCount) || cardCount < 0 || cardCount > MAX_FLASHCARDS) {
+    return `Flashcards must be between 0 and ${MAX_FLASHCARDS}.`;
+  }
+  if (!Number.isFinite(quizCount) || quizCount < 0 || quizCount > MAX_QUIZ_QUESTIONS) {
+    return `Quiz questions must be between 0 and ${MAX_QUIZ_QUESTIONS}.`;
+  }
+  if (cardCount + quizCount < 1) {
+    return 'Request at least 1 flashcard or quiz question.';
   }
   return null;
 }
 
 export function normalizeGeneratedDeck(
-  raw: {
-    subject?: string;
-    sourceSummary?: string;
-    flashcards?: Array<{ front: string; back: string; conceptId?: string }>;
-    quiz?: Array<{
-      type?: 'mcq' | 'free-response';
-      prompt: string;
-      options?: string[];
-      correctIndex?: number;
-      rubric?: string;
-      explanation: string;
-      conceptId?: string;
-    }>;
-    concepts?: Array<{ id?: string; label: string; summary: string; tier?: number }>;
-    edges?: Array<{ from: string; to: string; relation: string }>;
-  },
+  raw: RawGeneratedDeckPayload,
   title: string,
   generatedBy: string
 ): StudyDeck {
   const deckId = `deck-${Date.now()}`;
   const rawConcepts = raw.concepts && raw.concepts.length > 0
     ? raw.concepts
-    : [{ id: 'c1', label: title, summary: 'Core concept extracted from your notes.', tier: 0 }];
+    : [{ id: 'c1', label: title, summary: 'Core concept extracted from your source documents.', tier: 0 }];
 
   // Lay out concept nodes cleanly across tiers (3 columns max per tier)
   const tierGroups = new Map<number, number>();
@@ -309,7 +431,7 @@ export function normalizeGeneratedDeck(
     title: title.trim(),
     subject: raw.subject?.trim() || 'General Study',
     updatedAt: new Date().toISOString().slice(0, 10),
-    sourceSummary: raw.sourceSummary?.trim() || 'Generated from user study notes.',
+    sourceSummary: raw.sourceSummary?.trim() || 'Generated from uploaded documents and study notes.',
     generatedBy,
     flashcards,
     quiz,

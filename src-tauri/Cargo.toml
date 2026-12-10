@@ -3,28 +3,29 @@ name = "quizzedlet"
 version = "2.6.0"
 description = "Quizzedlet Dual-Backend Study Studio (Gemini 4 + Zero-Touch Ollama)"
 authors = ["Quizzedlet Contributors"]
-edition = "2024"
-rust-version = "1.85"
+edition = "2021"
+rust-version = "1.77"
 
 [lib]
 name = "quizzedlet_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
-tauri-build = { version = "2.5", features = [] }
+tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2.13.0", features = [] }
-tauri-plugin-http = "2.5.4"
-tauri-plugin-process = "2.3.1"
-serde = { version = "1.0.219", features = ["derive"] }
-serde_json = "1.0.140"
-tokio = { version = "1.48.0", features = ["rt-multi-thread", "time", "macros"] }
-# Use rustls-tls so Android APK cross-compilation needs no OpenSSL NDK setup
-reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls-tls"] }
+tauri = { version = "2", features = [] }
+tauri-plugin-http = "2"
+tauri-plugin-process = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "time", "macros"] }
+# Pin reqwest 0.12 with rustls-tls for broad Rust 1.77+ compatibility and clean Android NDK builds
+# (Note: reqwest 0.13 renamed `rustls-tls` to `rustls`; 0.12 builds cleanly on both older and newest Rust toolchains.)
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
-tauri-plugin-updater = "2.14.1"
+tauri-plugin-updater = "2"
 
 [profile.release]
 panic = "abort"

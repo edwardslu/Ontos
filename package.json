@@ -3,6 +3,9 @@
   "private": true,
   "version": "2.6.0",
   "type": "module",
+  "engines": {
+    "node": ">=20.19.0"
+  },
   "scripts": {
     "dev": "tsx server.ts",
     "start": "node server.ts",
@@ -10,7 +13,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/utils/studyEngine.test.ts src/utils/semverCompare.test.ts",
+    "test": "tsx --test src/utils/studyEngine.test.ts src/utils/semverCompare.test.ts src/utils/documentParser.test.ts",
     "tauri:exe": "tauri build --target x86_64-pc-windows-msvc --bundles nsis,msi",
     "tauri:apk": "tauri android build --apk"
   },
@@ -20,8 +23,10 @@
     "@vitejs/plugin-react": "^6.1.1",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
+    "jszip": "^3.10.2",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
+    "pdfjs-dist": "^6.5.438",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
     "vite": "^8.3.0"
@@ -31,7 +36,6 @@
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "autoprefixer": "^10.4.21",
-    "esbuild": "^0.25.0",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
     "typescript": "^7.0.2",

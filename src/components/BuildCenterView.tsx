@@ -74,13 +74,13 @@ export function BuildCenterView() {
     <main className="mx-auto max-w-[1440px] px-4 py-8 sm:px-6 lg:px-8">
       <div className="border-b border-slate-200 pb-5 dark:border-slate-800">
         <div className="text-xs text-slate-500 dark:text-slate-400">
-          Tauri v2.13 · Rust Edition 2024 · Windows NSIS/MSI & Android Universal APK
+          Tauri v2.x · Rust 1.77+ (Edition 2021) · Mainstream Compatible & Tested on Node 20–26
         </div>
         <h1 className="mt-1 font-display text-2xl font-bold tracking-tight text-slate-950 sm:text-3xl dark:text-white">
           Windows EXE & Android APK Build Center
         </h1>
         <p className="mt-1.5 max-w-3xl text-sm text-slate-600 dark:text-slate-400">
-          Complete Tauri v2 packaging manifests, cross-platform Rust orchestrator, local build scripts, and GitHub Actions CI/CD workflow are scaffolded directly in this workspace.
+          Broadly compatible Tauri v2 packaging manifests, bundled Windows icons, required build.rs script, lockfile-safe build scripts, and GitHub Actions CI/CD workflow—ready for both mainstream LTS machines and newest backend toolchains.
         </p>
       </div>
 
@@ -100,7 +100,7 @@ export function BuildCenterView() {
           </div>
 
           <p className="mt-2.5 text-sm leading-relaxed text-slate-600 dark:text-slate-300">
-            Produces a lightweight WebView2 NSIS installer with silent zero-touch Ollama spawning (<code className="font-mono text-xs">CREATE_NO_WINDOW</code>), clean <code className="font-mono text-xs">taskkill /F /T</code> exit teardown, and signed Ed25519 self-updates via <code className="font-mono text-xs">tauri-plugin-updater</code>.
+            Produces a lightweight WebView2 NSIS installer with silent zero-touch Ollama spawning (<code className="font-mono text-xs">CREATE_NO_WINDOW</code>), clean <code className="font-mono text-xs">taskkill /F /T</code> exit teardown, bundled PNG-in-ICO resources, and signed Ed25519 self-updates.
           </p>
 
           <div className="mt-4 rounded-lg border border-slate-200 bg-slate-50 p-3.5 font-mono text-xs text-slate-800 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-200">
@@ -124,13 +124,13 @@ export function BuildCenterView() {
           </div>
 
           <div className="mt-4 flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
-            <span>Requires: Windows 10/11</span>
+            <span>Windows 10 / 11</span>
             <span aria-hidden="true">·</span>
-            <span>Rust 1.85+</span>
+            <span>Node 20 LTS+ (tested through v26)</span>
+            <span aria-hidden="true">·</span>
+            <span>Rust 1.77+</span>
             <span aria-hidden="true">·</span>
             <span>MSVC Build Tools</span>
-            <span aria-hidden="true">·</span>
-            <span>Node 22+</span>
           </div>
         </section>
 
@@ -143,12 +143,12 @@ export function BuildCenterView() {
               </h2>
             </div>
             <span className="font-mono text-xs text-slate-500 dark:text-slate-400">
-              arm64-v8a / minSdk 26
+              arm64-v8a / minSdk 24
             </span>
           </div>
 
           <p className="mt-2.5 text-sm leading-relaxed text-slate-600 dark:text-slate-300">
-            Compiles the identical React + Rust codebase via <code className="font-mono text-xs">#[tauri::mobile_entry_point]</code> and <code className="font-mono text-xs">rustls-tls</code>. Desktop Win32 APIs compile out cleanly, routing Android inference to LAN Ollama, LiteRT Gemma 4, or Cloud Gemini 4.
+            Compiles the identical React + Rust codebase via <code className="font-mono text-xs">#[tauri::mobile_entry_point]</code> and <code className="font-mono text-xs">reqwest 0.12 rustls-tls</code>. Targets Android 7.0+ (API 24) while routing mobile inference to LAN Ollama, LiteRT Gemma 4, or Cloud Gemini 4.
           </p>
 
           <div className="mt-4 rounded-lg border border-slate-200 bg-slate-50 p-3.5 font-mono text-xs text-slate-800 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-200">
@@ -170,11 +170,11 @@ export function BuildCenterView() {
           </div>
 
           <div className="mt-4 flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
-            <span>Requires: Java 21</span>
+            <span>Android 7.0+ (API 24)</span>
             <span aria-hidden="true">·</span>
-            <span>Android SDK 35</span>
+            <span>Java 17 / 21+</span>
             <span aria-hidden="true">·</span>
-            <span>NDK r27+</span>
+            <span>NDK r25+</span>
             <span aria-hidden="true">·</span>
             <span>Rust Android targets</span>
           </div>

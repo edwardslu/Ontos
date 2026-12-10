@@ -182,11 +182,11 @@ async function runThirdPartyUpdateScan(): Promise<UpdateScanReport> {
       name: 'Tauri v2 Core (EXE & APK)',
       category: 'Desktop & Mobile Shell',
       ecosystem: 'crates',
-      currentVersion: pinned.cargo['tauri'] ?? '2.9.0',
+      currentVersion: pinned.cargo['tauri'] === '2' ? '2.0.0' : (pinned.cargo['tauri'] ?? '2.0.0'),
       registryUrl: 'https://crates.io/api/v1/crates/tauri',
       sourceLabel: 'crates.io (tauri)',
       sourceUrl: 'https://crates.io/crates/tauri',
-      apiCompatibilityNote: 'Provides Windows NSIS/MSI bundler, Android Gradle APK integration, and v2 capabilities schema.',
+      apiCompatibilityNote: 'Broad v2 semver range compiles on Rust 1.77+ through newest toolchains for Windows NSIS/MSI and Android APK.',
       parseLatest: (json) => {
         const crate = (json.crate ?? {}) as Record<string, unknown>;
         return {
@@ -209,7 +209,10 @@ async function runThirdPartyUpdateScan(): Promise<UpdateScanReport> {
       name: 'tauri-plugin-updater',
       category: 'Desktop & Mobile Shell',
       ecosystem: 'crates',
-      currentVersion: pinned.cargo['tauri-plugin-updater'] ?? '2.9.0',
+      currentVersion:
+        pinned.cargo['tauri-plugin-updater'] === '2'
+          ? '2.0.0'
+          : (pinned.cargo['tauri-plugin-updater'] ?? '2.0.0'),
       registryUrl: 'https://crates.io/api/v1/crates/tauri-plugin-updater',
       sourceLabel: 'crates.io (tauri-plugin-updater)',
       sourceUrl: 'https://crates.io/crates/tauri-plugin-updater',
@@ -237,7 +240,7 @@ async function runThirdPartyUpdateScan(): Promise<UpdateScanReport> {
       registryUrl: 'https://crates.io/api/v1/crates/reqwest',
       sourceLabel: 'crates.io (reqwest)',
       sourceUrl: 'https://crates.io/crates/reqwest',
-      apiCompatibilityNote: 'Async HTTP client compiled with rustls-tls to avoid OpenSSL linking issues during Android APK builds.',
+      apiCompatibilityNote: 'Pinned to mainstream 0.12 (rustls-tls) for Rust 1.77+ & Android NDK compatibility; note 0.13 renamed rustls-tls to rustls.',
       parseLatest: (json) => {
         const crate = (json.crate ?? {}) as Record<string, unknown>;
         return {
@@ -379,14 +382,28 @@ const BUILD_ARTIFACT_MANIFEST: Array<{
     path: 'src-tauri/tauri.conf.json',
     target: 'shared',
     language: 'json',
-    description: 'Tauri v2 bundler config for Windows NSIS/MSI (.exe), Android minSdkVersion 26 (.apk), and signed updater.',
+    description: 'Tauri v2 bundler config for Windows NSIS/MSI (.exe), Android minSdkVersion 24 (.apk), and signed updater.',
   },
   {
     id: 'cargo-toml',
     path: 'src-tauri/Cargo.toml',
     target: 'shared',
     language: 'toml',
-    description: 'Rust 2024 crate manifest using rustls-tls for clean Windows & Android NDK compilation.',
+    description: 'Mainstream Rust 1.77+ / Edition 2021 manifest using reqwest 0.12 rustls-tls for Windows & Android builds.',
+  },
+  {
+    id: 'build-rs',
+    path: 'src-tauri/build.rs',
+    target: 'shared',
+    language: 'rust',
+    description: 'Required Tauri v2 Cargo build script that populates OUT_DIR and compiles Windows icon resources.',
+  },
+  {
+    id: 'main-rs',
+    path: 'src-tauri/src/main.rs',
+    target: 'windows-exe',
+    language: 'rust',
+    description: 'Windows release entrypoint suppressing console windows via windows_subsystem attribute.',
   },
   {
     id: 'ollama-rs',
@@ -441,27 +458,41 @@ const BUILD_ARTIFACT_MANIFEST: Array<{
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '1mb' }));
+  app.use(express.json({ limit: '5mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({
       status: 'ok',
       app: 'Quizzedlet',
       version: '2.6.0',
-      standards: 'December 2026',
+      standards: 'Mainstream Compatible + Dec 2026 Ready',
       geminiConfigured: Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'),
     });
   });
 
-  // Cloud Gemini 4 study deck generator
+  // Cloud Gemini 4 study deck batch generator (supports chunked multi-batch runs up to 100 cards + 100 quiz questions)
   app.post('/api/study/generate', async (req, res) => {
     try {
-      const { title, notes, workload = 'workhorse', cardCount = 5, quizCount = 3 } = req.body as {
+      const {
+        title,
+        notes,
+        workload = 'workhorse',
+        cardCount = 10,
+        quizCount = 10,
+        includeConcepts = true,
+        batchIndex = 0,
+        totalBatches = 1,
+        avoidPrompts = [],
+      } = req.body as {
         title?: string;
         notes?: string;
         workload?: 'workhorse' | 'reasoning';
         cardCount?: number;
         quizCount?: number;
+        includeConcepts?: boolean;
+        batchIndex?: number;
+        totalBatches?: number;
+        avoidPrompts?: string[];
       };
 
       if (!title || typeof title !== 'string' || !title.trim()) {
@@ -469,26 +500,47 @@ async function startServer() {
         return;
       }
       if (!notes || typeof notes !== 'string' || notes.trim().length < 40) {
-        res.status(400).json({ error: 'Provide at least 40 characters of study notes.' });
+        res.status(400).json({ error: 'Provide at least 40 characters of study notes or uploaded document text.' });
         return;
       }
-      if (notes.length > 40000) {
-        res.status(400).json({ error: 'Study notes exceed the 40,000-character limit.' });
+      if (notes.length > 250000) {
+        res.status(400).json({ error: 'Source text exceeds the 250,000-character limit.' });
         return;
       }
 
-      const safeCards = Math.min(12, Math.max(3, Number(cardCount) || 5));
-      const safeQuiz = Math.min(8, Math.max(2, Number(quizCount) || 3));
+      const safeCards = Math.min(25, Math.max(0, Math.floor(Number(cardCount) || 0)));
+      const safeQuiz = Math.min(25, Math.max(0, Math.floor(Number(quizCount) || 0)));
+      if (safeCards + safeQuiz < 1) {
+        res.status(400).json({ error: 'Each generation batch must request at least 1 flashcard or quiz item.' });
+        return;
+      }
+
+      const safeAvoid = Array.isArray(avoidPrompts)
+        ? avoidPrompts.filter((p): p is string => typeof p === 'string').slice(-40)
+        : [];
 
       const ai = createGeminiClient();
       const thinkingLevel = workload === 'reasoning' ? ThinkingLevel.HIGH : ThinkingLevel.LOW;
 
+      const batchInstruction =
+        totalBatches > 1
+          ? `This is batch ${Number(batchIndex) + 1} of ${Number(totalBatches)}. Cover distinct sections and details from the source material that have NOT been covered yet.`
+          : '';
+      const avoidInstruction =
+        safeAvoid.length > 0
+          ? `\nDo NOT repeat or closely paraphrase any of these already-generated prompts:\n- ${safeAvoid.join('\n- ')}`
+          : '';
+
+      const conceptInstruction = includeConcepts
+        ? 'Also generate 4-6 prerequisite concept graph nodes with directed edges.'
+        : 'Return empty arrays for concepts and edges (already generated in batch 1), and assign conceptId as "c1".';
+
       const response = await ai.models.generateContent({
         model: 'gemini-4-hydrogen',
-        contents: `Create a high-precision study deck titled "${title.trim()}" from the following study material.
-Generate ${safeCards} concise, high-retention flashcards, ${safeQuiz} quiz questions (mix of multiple-choice with 4 options and 1 free-response question with a grading rubric), and 3-5 prerequisite concept graph nodes with directed edges.
+        contents: `Create study material for "${title.trim()}". ${batchInstruction}
+Generate exactly ${safeCards} concise, high-retention flashcards and exactly ${safeQuiz} quiz questions (mostly 4-option multiple-choice plus 1-2 free-response questions with grading rubrics when quiz count >= 3). ${conceptInstruction}${avoidInstruction}
 
-Study Material:
+Source Material:
 ${notes.trim()}`,
         config: {
           systemInstruction:
