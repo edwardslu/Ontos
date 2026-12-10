@@ -119,7 +119,7 @@ test('repairAndParseJson recovers fenced JSON with trailing commas from local 4B
 
 test('parseOllamaPullChunk extracts download percentage from NDJSON', () => {
   const mid = parseOllamaPullChunk('{"status":"pulling digest","completed":250,"total":1000}');
-  assert.deepEqual(mid, { status: 'pulling digest', percent: 25 });
+  assert.deepEqual(mid, { status: 'pulling digest', percent: 25, completed: 250, total: 1000 });
 
   const done = parseOllamaPullChunk('{"status":"success"}');
   assert.deepEqual(done, { status: 'success', percent: 100 });

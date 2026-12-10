@@ -1,4 +1,4 @@
-import type { BackendSettings, StudyDeck } from '../types/quizzedlet.ts';
+import type { BackendSettings, StudyDeck, StudyFolder } from '../types/quizzedlet.ts';
 
 export const DEFAULT_BACKEND_SETTINGS: BackendSettings = {
   provider: 'cloud',
@@ -15,14 +15,56 @@ export const DEFAULT_BACKEND_SETTINGS: BackendSettings = {
   scanIntervalHours: 24,
 };
 
+export const SEED_FOLDERS: StudyFolder[] = [
+  {
+    id: 'folder-cs-systems',
+    name: 'CS 340 — Distributed & Systems Engineering',
+    code: 'CS 340',
+    createdAt: '2026-12-01',
+  },
+  {
+    id: 'folder-biochem',
+    name: 'BIO 210 — Cellular Biochemistry',
+    code: 'BIO 210',
+    createdAt: '2026-12-01',
+  },
+];
+
 export const SEED_DECKS: StudyDeck[] = [
   {
     id: 'deck-raft-consensus',
     title: 'Distributed Systems & Raft Consensus',
     subject: 'Computer Science',
     updatedAt: '2026-12-08',
+    folderId: 'folder-cs-systems',
+    parentDeckId: null,
     sourceSummary: 'Lecture 07–09: State machine replication, leader election, log matching, and split-brain prevention.',
     generatedBy: 'Gemini 4 Hydrogen',
+    sourceFiles: [
+      {
+        fileId: 'seed-raft-pdf',
+        fileName: '07-Raft-Consensus.pdf',
+        format: 'PDF',
+        mimeType: 'application/pdf',
+        unitLabel: 'pages',
+        unitCount: 18,
+        fallbackExcerpt: `--- Page 6 ---
+Leader Election & Randomized Timeouts
+Raft divides time into monotonically increasing terms. When a follower receives no heartbeat before its election timeout (randomized across 150–300 ms), it increments currentTerm, transitions to Candidate, votes for itself, and broadcasts RequestVote RPCs. Randomization ensures split votes resolve quickly.
+
+--- Page 11 ---
+Log Matching Property & AppendEntries
+If two entries in different logs have the same index and term, then they store the same command, and the logs are identical in all preceding entries. Leaders include prevLogIndex and prevLogTerm in every AppendEntries RPC to enforce consistency inductively.
+
+--- Page 14 ---
+Safety & Figure 8 Commit Rule
+A leader must never commit log entries from previous terms solely by counting replicas. Only log entries from the leader's current term are committed by counting replicas on a majority quorum; once an entry from the current term commits, all prior entries commit indirectly via Log Matching.
+
+--- Page 15 ---
+Election Restriction & Quorum Intersection
+Voters deny RequestVote if their own log is more up-to-date than the candidate's log (comparing last log term first, then last log index). Because both election and commitment require a strict majority floor(N/2) + 1, any two quorums intersect at least one server carrying every committed entry.`,
+      },
+    ],
     concepts: [
       {
         id: 'c-smr',
@@ -80,6 +122,13 @@ export const SEED_DECKS: StudyDeck[] = [
         easeFactor: 2.5,
         intervalDays: 6,
         repetitions: 2,
+        source: {
+          fileId: 'seed-raft-pdf',
+          fileName: '07-Raft-Consensus.pdf',
+          pageOrSlideNumber: 6,
+          sectionLabel: 'Leader Election',
+          unitType: 'page',
+        },
       },
       {
         id: 'fc-raft-2',
@@ -89,6 +138,13 @@ export const SEED_DECKS: StudyDeck[] = [
         easeFactor: 2.5,
         intervalDays: 1,
         repetitions: 1,
+        source: {
+          fileId: 'seed-raft-pdf',
+          fileName: '07-Raft-Consensus.pdf',
+          pageOrSlideNumber: 11,
+          sectionLabel: 'Log Matching Property',
+          unitType: 'page',
+        },
       },
       {
         id: 'fc-raft-3',
@@ -98,6 +154,13 @@ export const SEED_DECKS: StudyDeck[] = [
         easeFactor: 2.4,
         intervalDays: 0,
         repetitions: 0,
+        source: {
+          fileId: 'seed-raft-pdf',
+          fileName: '07-Raft-Consensus.pdf',
+          pageOrSlideNumber: 14,
+          sectionLabel: 'Figure 8 Commit Rule',
+          unitType: 'page',
+        },
       },
       {
         id: 'fc-raft-4',
@@ -107,6 +170,13 @@ export const SEED_DECKS: StudyDeck[] = [
         easeFactor: 2.5,
         intervalDays: 6,
         repetitions: 2,
+        source: {
+          fileId: 'seed-raft-pdf',
+          fileName: '07-Raft-Consensus.pdf',
+          pageOrSlideNumber: 15,
+          sectionLabel: 'Election Restriction',
+          unitType: 'page',
+        },
       },
     ],
     quiz: [
@@ -118,6 +188,13 @@ export const SEED_DECKS: StudyDeck[] = [
         correctIndex: 1,
         explanation: 'Raft requires a strict majority quorum floor(N/2) + 1. For N = 5, quorum is 3 nodes, tolerating up to 2 crash failures.',
         conceptId: 'c-election',
+        source: {
+          fileId: 'seed-raft-pdf',
+          fileName: '07-Raft-Consensus.pdf',
+          pageOrSlideNumber: 15,
+          sectionLabel: 'Quorum Intersection',
+          unitType: 'page',
+        },
       },
       {
         id: 'q-raft-2',
@@ -132,6 +209,13 @@ export const SEED_DECKS: StudyDeck[] = [
         correctIndex: 2,
         explanation: 'Monotonic terms guarantee that any server discovering a higher term recognizes its own authority as stale and steps down to Follower immediately.',
         conceptId: 'c-terms',
+        source: {
+          fileId: 'seed-raft-pdf',
+          fileName: '07-Raft-Consensus.pdf',
+          pageOrSlideNumber: 6,
+          sectionLabel: 'Monotonic Terms',
+          unitType: 'page',
+        },
       },
       {
         id: 'q-raft-3',
@@ -140,6 +224,13 @@ export const SEED_DECKS: StudyDeck[] = [
         rubric: 'Voter checks candidate last log term and index against its own log, rejecting RequestVote if candidate log is less up-to-date; because committed entries exist on a majority quorum and elections require a majority quorum, the two quorums intersect at least one server holding every committed entry.',
         explanation: 'Quorum intersection guarantees at least one voter in any winning election holds every previously committed entry, and the up-to-date log check prevents that voter from electing a candidate missing those entries.',
         conceptId: 'c-safety',
+        source: {
+          fileId: 'seed-raft-pdf',
+          fileName: '07-Raft-Consensus.pdf',
+          pageOrSlideNumber: 15,
+          sectionLabel: 'Election Restriction',
+          unitType: 'page',
+        },
       },
     ],
   },
@@ -148,8 +239,31 @@ export const SEED_DECKS: StudyDeck[] = [
     title: 'Cellular Respiration & Chemiosmosis',
     subject: 'Biochemistry',
     updatedAt: '2026-12-06',
+    folderId: 'folder-biochem',
+    parentDeckId: null,
     sourceSummary: 'Glycolysis regulation, pyruvate dehydrogenase complex, citric acid cycle yield, and mitochondrial ATP synthase.',
     generatedBy: 'Ollama gemma4:e4b (Local)',
+    sourceFiles: [
+      {
+        fileId: 'seed-bio-pptx',
+        fileName: '04-Cellular-Bioenergetics.pptx',
+        format: 'PPTX',
+        mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+        unitLabel: 'slides',
+        unitCount: 16,
+        fallbackExcerpt: `--- Slide 5 ---
+Committed Step of Glycolysis: PFK-1
+Phosphofructokinase-1 converts fructose-6-phosphate to fructose-1,6-bisphosphate. High cytosolic ATP and citrate inhibit PFK-1 allosterically; AMP and fructose-2,6-bisphosphate potently activate it.
+
+--- Slide 11 ---
+Complex I vs. Complex II Entry Points
+NADH donates electrons to Complex I (pumping 4 H+), whereas FADH2 enters at Complex II (succinate dehydrogenase), which does not translocate protons across the inner mitochondrial membrane.
+
+--- Slide 14 ---
+Complex IV & Uncoupling Proteins (UCP1)
+Cytochrome c oxidase (Complex IV) reduces O2 to H2O. Thermogenin (UCP1) creates a proton leak channel back into the matrix, dissipating the proton-motive force as heat while accelerating O2 consumption.`,
+      },
+    ],
     concepts: [
       {
         id: 'c-glyc',
@@ -198,6 +312,13 @@ export const SEED_DECKS: StudyDeck[] = [
         easeFactor: 2.5,
         intervalDays: 6,
         repetitions: 2,
+        source: {
+          fileId: 'seed-bio-pptx',
+          fileName: '04-Cellular-Bioenergetics.pptx',
+          pageOrSlideNumber: 5,
+          sectionLabel: 'PFK-1 Regulation',
+          unitType: 'slide',
+        },
       },
       {
         id: 'fc-bio-2',
@@ -207,6 +328,13 @@ export const SEED_DECKS: StudyDeck[] = [
         easeFactor: 2.5,
         intervalDays: 1,
         repetitions: 1,
+        source: {
+          fileId: 'seed-bio-pptx',
+          fileName: '04-Cellular-Bioenergetics.pptx',
+          pageOrSlideNumber: 11,
+          sectionLabel: 'Complex II Entry',
+          unitType: 'slide',
+        },
       },
       {
         id: 'fc-bio-3',
@@ -216,6 +344,13 @@ export const SEED_DECKS: StudyDeck[] = [
         easeFactor: 2.5,
         intervalDays: 0,
         repetitions: 0,
+        source: {
+          fileId: 'seed-bio-pptx',
+          fileName: '04-Cellular-Bioenergetics.pptx',
+          pageOrSlideNumber: 14,
+          sectionLabel: 'Uncoupling Proteins',
+          unitType: 'slide',
+        },
       },
     ],
     quiz: [
@@ -227,6 +362,13 @@ export const SEED_DECKS: StudyDeck[] = [
         correctIndex: 3,
         explanation: 'Complex IV (cytochrome c oxidase) transfers electrons from cytochrome c to O2, reducing it to H2O while translocating protons.',
         conceptId: 'c-etc',
+        source: {
+          fileId: 'seed-bio-pptx',
+          fileName: '04-Cellular-Bioenergetics.pptx',
+          pageOrSlideNumber: 14,
+          sectionLabel: 'Complex IV',
+          unitType: 'slide',
+        },
       },
       {
         id: 'q-bio-2',
@@ -235,6 +377,13 @@ export const SEED_DECKS: StudyDeck[] = [
         rubric: 'ATP binds an allosteric inhibitory site on PFK-1 lowering its affinity for fructose-6-phosphate; citrate reinforces ATP inhibition signaling abundant biosynthetic precursors from the citric acid cycle.',
         explanation: 'Both ATP and citrate act as negative allosteric effectors on PFK-1, slowing glycolysis when cellular energy and TCA intermediates are abundant.',
         conceptId: 'c-glyc',
+        source: {
+          fileId: 'seed-bio-pptx',
+          fileName: '04-Cellular-Bioenergetics.pptx',
+          pageOrSlideNumber: 5,
+          sectionLabel: 'PFK-1 Regulation',
+          unitType: 'slide',
+        },
       },
     ],
   },
@@ -243,7 +392,9 @@ export const SEED_DECKS: StudyDeck[] = [
     title: 'Tauri v2 Cross-Platform Desktop & Mobile',
     subject: 'Systems Engineering',
     updatedAt: '2026-12-09',
-    sourceSummary: 'Dec 2026 specification: Conditional compilation for Windows EXE and Android APK, rustls TLS, and zero-touch Ollama lifecycle.',
+    folderId: 'folder-cs-systems',
+    parentDeckId: 'deck-raft-consensus',
+    sourceSummary: 'Week 10 Subdeck: Conditional compilation for Windows EXE and Android APK, rustls TLS, and zero-touch Ollama lifecycle.',
     generatedBy: 'Gemini 4 Hydrogen',
     concepts: [
       {

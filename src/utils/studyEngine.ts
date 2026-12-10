@@ -1,4 +1,14 @@
-import type { Flashcard, MasteryRating, QuizQuestion, StudyDeck } from '../types/quizzedlet.ts';
+import type {
+  DeckSourceFileRef,
+  Flashcard,
+  MasteryRating,
+  QuizQuestion,
+  StudyDeck,
+} from '../types/quizzedlet.ts';
+import {
+  resolveItemCitation,
+  type RawSourceCitationInput,
+} from './sourceCitations.ts';
 
 export const MAX_FLASHCARDS = 100;
 export const MAX_QUIZ_QUESTIONS = 100;
@@ -22,7 +32,12 @@ export interface GenerationBatchStep {
 export interface RawGeneratedDeckPayload {
   subject?: string;
   sourceSummary?: string;
-  flashcards?: Array<{ front: string; back: string; conceptId?: string }>;
+  flashcards?: Array<{
+    front: string;
+    back: string;
+    conceptId?: string;
+    source?: RawSourceCitationInput;
+  }>;
   quiz?: Array<{
     type?: 'mcq' | 'free-response';
     prompt: string;
@@ -31,6 +46,7 @@ export interface RawGeneratedDeckPayload {
     rubric?: string;
     explanation: string;
     conceptId?: string;
+    source?: RawSourceCitationInput;
   }>;
   concepts?: Array<{ id?: string; label: string; summary: string; tier?: number }>;
   edges?: Array<{ from: string; to: string; relation: string }>;
@@ -321,6 +337,8 @@ export function scoreLocalFreeResponse(
 export function parseOllamaPullChunk(ndjsonLine: string): {
   status: string;
   percent: number | null;
+  completed?: number;
+  total?: number;
 } | null {
   const clean = ndjsonLine.trim();
   if (!clean) return null;
@@ -333,7 +351,7 @@ export function parseOllamaPullChunk(ndjsonLine: string): {
     const status = parsed.status ?? 'Downloading';
     if (typeof parsed.completed === 'number' && typeof parsed.total === 'number' && parsed.total > 0) {
       const pct = Math.min(100, Math.max(0, Math.round((parsed.completed / parsed.total) * 100)));
-      return { status, percent: pct };
+      return { status, percent: pct, completed: parsed.completed, total: parsed.total };
     }
     return { status, percent: status.toLowerCase() === 'success' ? 100 : null };
   } catch {
@@ -374,7 +392,8 @@ export function validateDeckGenerationInput(
 export function normalizeGeneratedDeck(
   raw: RawGeneratedDeckPayload,
   title: string,
-  generatedBy: string
+  generatedBy: string,
+  sourceFiles: DeckSourceFileRef[] = []
 ): StudyDeck {
   const deckId = `deck-${Date.now()}`;
   const rawConcepts = raw.concepts && raw.concepts.length > 0
@@ -408,6 +427,7 @@ export function normalizeGeneratedDeck(
     easeFactor: 2.5,
     intervalDays: 0,
     repetitions: 0,
+    source: resolveItemCitation(fc.source, sourceFiles),
   }));
 
   const quiz: QuizQuestion[] = (raw.quiz ?? []).map((q, idx) => {
@@ -421,6 +441,7 @@ export function normalizeGeneratedDeck(
       rubric: !isMcq ? q.rubric || q.explanation : undefined,
       explanation: q.explanation,
       conceptId: q.conceptId && conceptIdSet.has(q.conceptId) ? q.conceptId : fallbackConceptId,
+      source: resolveItemCitation(q.source, sourceFiles),
     };
   });
 
@@ -433,6 +454,7 @@ export function normalizeGeneratedDeck(
     updatedAt: new Date().toISOString().slice(0, 10),
     sourceSummary: raw.sourceSummary?.trim() || 'Generated from uploaded documents and study notes.',
     generatedBy,
+    sourceFiles: sourceFiles.length > 0 ? sourceFiles : undefined,
     flashcards,
     quiz,
     concepts,

@@ -538,13 +538,14 @@ async function startServer() {
       const response = await ai.models.generateContent({
         model: 'gemini-4-hydrogen',
         contents: `Create study material for "${title.trim()}". ${batchInstruction}
-Generate exactly ${safeCards} concise, high-retention flashcards and exactly ${safeQuiz} quiz questions (mostly 4-option multiple-choice plus 1-2 free-response questions with grading rubrics when quiz count >= 3). ${conceptInstruction}${avoidInstruction}
+Generate exactly ${safeCards} concise, high-retention flashcards and exactly ${safeQuiz} quiz questions (mostly 4-option multiple-choice plus 1-2 free-response questions with grading rubrics when quiz count >= 3). ${conceptInstruction}
+Whenever the source material includes "=== Source File: <fileName> [fileId: <id>] ===" headers or "--- Page N ---" / "--- Slide N ---" markers, populate each flashcard and quiz item's "source" object with the exact fileId, fileName, integer pageOrSlideNumber (when present), and concise sectionLabel.${avoidInstruction}
 
 Source Material:
 ${notes.trim()}`,
         config: {
           systemInstruction:
-            'You are Quizzedlet, an academic study-deck synthesizer. Return strictly structured JSON matching the schema. Ground every card, quiz question, and concept solely in the provided notes.',
+            'You are Quizzedlet, an academic study-deck synthesizer. Return strictly structured JSON matching the schema. Ground every card, quiz question, and concept solely in the provided notes, and cite exact source fileId, fileName, and page/slide number whenever source headers appear.',
           thinkingConfig: { thinkingLevel },
           responseMimeType: 'application/json',
           responseSchema: {
@@ -585,6 +586,15 @@ ${notes.trim()}`,
                     front: { type: Type.STRING },
                     back: { type: Type.STRING },
                     conceptId: { type: Type.STRING },
+                    source: {
+                      type: Type.OBJECT,
+                      properties: {
+                        fileId: { type: Type.STRING },
+                        fileName: { type: Type.STRING },
+                        pageOrSlideNumber: { type: Type.INTEGER },
+                        sectionLabel: { type: Type.STRING },
+                      },
+                    },
                   },
                   required: ['front', 'back', 'conceptId'],
                 },
@@ -601,6 +611,15 @@ ${notes.trim()}`,
                     rubric: { type: Type.STRING },
                     explanation: { type: Type.STRING },
                     conceptId: { type: Type.STRING },
+                    source: {
+                      type: Type.OBJECT,
+                      properties: {
+                        fileId: { type: Type.STRING },
+                        fileName: { type: Type.STRING },
+                        pageOrSlideNumber: { type: Type.INTEGER },
+                        sectionLabel: { type: Type.STRING },
+                      },
+                    },
                   },
                   required: ['type', 'prompt', 'explanation', 'conceptId'],
                 },

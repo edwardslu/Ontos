@@ -13,7 +13,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/utils/studyEngine.test.ts src/utils/semverCompare.test.ts src/utils/documentParser.test.ts",
+    "test": "tsx --test src/utils/studyEngine.test.ts src/utils/semverCompare.test.ts src/utils/documentParser.test.ts src/utils/tauriBridge.test.ts src/utils/deckHierarchy.test.ts src/utils/ollamaModels.test.ts src/utils/sourceQueue.test.ts src/utils/sourceCitations.test.ts",
     "tauri:exe": "tauri build --target x86_64-pc-windows-msvc --bundles nsis,msi",
     "tauri:apk": "tauri android build --apk"
   },

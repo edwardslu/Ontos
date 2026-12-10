@@ -10,6 +10,50 @@ import {
   Terminal,
 } from 'lucide-react';
 import type { BuildArtifactFile } from '../types/quizzedlet.ts';
+import { isTauriRuntime } from '../utils/tauriBridge.ts';
+
+const EMBEDDED_DESKTOP_ARTIFACTS: BuildArtifactFile[] = [
+  {
+    id: 'tauri-conf',
+    path: 'src-tauri/tauri.conf.json',
+    target: 'shared',
+    language: 'json',
+    description: 'Tauri v2 bundler config for Windows NSIS/MSI (.exe), Android minSdkVersion 24 (.apk), and signed updater.',
+    content: '// Active inside this compiled Tauri v2 desktop/mobile binary.\n// Inspect the full file in your source repository at src-tauri/tauri.conf.json.',
+  },
+  {
+    id: 'lib-rs',
+    path: 'src-tauri/src/lib.rs',
+    target: 'shared',
+    language: 'rust',
+    description: 'Registers Rust Tauri IPC commands (spawn_ollama, ollama_proxy_request, bootstrap_ollama, scan_third_party_registries).',
+    content: '// Running natively in Rust inside this Tauri v2 build.\n// Commands wired: spawn_ollama, bootstrap_ollama, ollama_proxy_request, stop_ollama, set_auto_stop, get_env_gemini_key, scan_third_party_registries.',
+  },
+  {
+    id: 'ollama-rs',
+    path: 'src-tauri/src/ollama.rs',
+    target: 'windows-exe',
+    language: 'rust',
+    description: 'Silent ollama serve spawner (CREATE_NO_WINDOW = 0x08000000) and CORS-free reqwest Ollama HTTP proxy.',
+    content: '// Running natively in Rust inside this Tauri v2 build.\n// Spawns ollama.exe silently with CREATE_NO_WINDOW and proxies /api/* and /v1/* requests bypassing WebView2 CORS.',
+  },
+  {
+    id: 'build-exe-ps1',
+    path: 'scripts/build-exe.ps1',
+    target: 'windows-exe',
+    language: 'powershell',
+    description: 'Windows EXE/MSI build script with Node >=20.19 PATH guard and automatic stale lockfile fallback.',
+    content: 'powershell -ExecutionPolicy Bypass -File scripts/build-exe.ps1',
+  },
+  {
+    id: 'build-apk-sh',
+    path: 'scripts/build-apk.sh',
+    target: 'android-apk',
+    language: 'bash',
+    description: 'Android universal APK build script targeting minSdk 24 (Android 7.0+).',
+    content: 'bash scripts/build-apk.sh',
+  },
+];
 
 export function BuildCenterView() {
   const [files, setFiles] = useState<BuildArtifactFile[]>([]);
@@ -21,6 +65,13 @@ export function BuildCenterView() {
 
   useEffect(() => {
     let active = true;
+    if (isTauriRuntime()) {
+      setFiles(EMBEDDED_DESKTOP_ARTIFACTS);
+      setSelectedFileId(EMBEDDED_DESKTOP_ARTIFACTS[0].id);
+      setLoading(false);
+      return;
+    }
+
     (async () => {
       try {
         const resp = await fetch('/api/build-artifacts');

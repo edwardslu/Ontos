@@ -6,6 +6,26 @@ export type WorkloadMode = 'workhorse' | 'reasoning';
 
 export type MasteryRating = 'again' | 'hard' | 'good' | 'easy';
 
+export interface SourceCitation {
+  fileId: string;
+  fileName: string;
+  pageOrSlideNumber?: number;
+  sectionLabel?: string;
+  unitType?: 'page' | 'slide' | 'section';
+}
+
+export interface DeckSourceFileRef {
+  fileId: string;
+  fileName: string;
+  relativePath?: string;
+  format: 'PDF' | 'PPTX' | 'DOCX' | 'TEXT';
+  mimeType: string;
+  unitLabel: string;
+  unitCount: number;
+  savedPath?: string;
+  fallbackExcerpt?: string;
+}
+
 export interface Flashcard {
   id: string;
   front: string;
@@ -15,6 +35,7 @@ export interface Flashcard {
   intervalDays: number;
   repetitions: number;
   lastReviewedAt?: string;
+  source?: SourceCitation;
 }
 
 export interface QuizQuestion {
@@ -26,6 +47,7 @@ export interface QuizQuestion {
   rubric?: string;
   explanation: string;
   conceptId: string;
+  source?: SourceCitation;
 }
 
 export interface ConceptNode {
@@ -43,6 +65,13 @@ export interface ConceptEdge {
   relation: string;
 }
 
+export interface StudyFolder {
+  id: string;
+  name: string;
+  code?: string;
+  createdAt: string;
+}
+
 export interface StudyDeck {
   id: string;
   title: string;
@@ -50,6 +79,9 @@ export interface StudyDeck {
   updatedAt: string;
   sourceSummary: string;
   generatedBy: string;
+  folderId?: string | null;
+  parentDeckId?: string | null;
+  sourceFiles?: DeckSourceFileRef[];
   flashcards: Flashcard[];
   quiz: QuizQuestion[];
   concepts: ConceptNode[];
@@ -80,12 +112,20 @@ export type OllamaConnectionStatus =
   | 'stopped'
   | 'unreachable';
 
+export interface InstalledOllamaModel {
+  name: string;
+  sizeBytes?: number;
+  sizeLabel?: string;
+}
+
 export interface OllamaRuntimeState {
   status: OllamaConnectionStatus;
   managedByApp: boolean;
   installedModels: string[];
+  installedModelDetails?: InstalledOllamaModel[];
   activeModel: string;
   pullProgressPct: number;
+  pullTransferDetail?: string;
   statusDetail: string;
   lastCheckedAt?: string;
 }

@@ -1,29 +1,65 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
+  Check,
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  CornerDownRight,
+  ExternalLink,
+  Eye,
+  EyeOff,
+  FileText,
+  Folder,
+  FolderInput,
+  FolderOpen,
+  FolderPlus,
+  Layers,
   Loader2,
   Moon,
+  Pencil,
+  Plus,
   RotateCcw,
   Sun,
   Trash2,
+  X,
   XCircle,
 } from 'lucide-react';
 import type {
   BackendSettings,
   MasteryRating,
+  SourceCitation,
   StudyDeck,
+  StudyFolder,
 } from '../types/quizzedlet.ts';
+import {
+  buildDeckTree,
+  getDeckBreadcrumb,
+  getDirectSubdecks,
+  getValidParentCandidates,
+  type DeckTreeNode,
+} from '../utils/deckHierarchy.ts';
+import { formatSourceCitation } from '../utils/sourceCitations.ts';
+import {
+  openSourceCitation,
+  type OpenSourceResult,
+} from '../utils/sourceStorage.ts';
 import {
   applySpacedRepetition,
   calculateDeckMastery,
   scoreLocalFreeResponse,
 } from '../utils/studyEngine.ts';
+import {
+  isTauriRuntime,
+  resolveDesktopGeminiApiKey,
+} from '../utils/tauriBridge.ts';
+import { gradeFreeResponseDirect } from '../utils/desktopGemini.ts';
+import { SourcePreviewModal } from './SourcePreviewModal.tsx';
 
 type StudyTab = 'flashcards' | 'quiz' | 'graph';
 
 interface StudyWorkspaceProps {
+  folders: StudyFolder[];
   decks: StudyDeck[];
   activeDeckId: string;
   settings: BackendSettings;
@@ -32,11 +68,20 @@ interface StudyWorkspaceProps {
   onSelectDeck: (deckId: string) => void;
   onUpdateDeck: (updated: StudyDeck) => void;
   onDeleteDeck: (deckId: string) => void;
-  onOpenNewDeck: () => void;
+  onCreateFolder: (name: string) => StudyFolder;
+  onRenameFolder: (folderId: string, newName: string) => void;
+  onDeleteFolder: (folderId: string) => void;
+  onMoveDeck: (
+    deckId: string,
+    targetFolderId: string | null,
+    targetParentDeckId: string | null
+  ) => void;
+  onOpenNewDeck: (opts?: { folderId?: string | null; parentDeckId?: string | null }) => void;
   onJumpToBackends: () => void;
 }
 
 export function StudyWorkspace({
+  folders,
   decks,
   activeDeckId,
   settings,
@@ -45,6 +90,10 @@ export function StudyWorkspace({
   onSelectDeck,
   onUpdateDeck,
   onDeleteDeck,
+  onCreateFolder,
+  onRenameFolder,
+  onDeleteFolder,
+  onMoveDeck,
   onOpenNewDeck,
   onJumpToBackends,
 }: StudyWorkspaceProps) {
@@ -56,6 +105,20 @@ export function StudyWorkspace({
   const [tab, setTab] = useState<StudyTab>('flashcards');
   const [cardIndex, setCardIndex] = useState(0);
   const [flipped, setFlipped] = useState(false);
+  const [frontSourceRevealed, setFrontSourceRevealed] = useState(false);
+  const [sourcePreview, setSourcePreview] = useState<OpenSourceResult | null>(null);
+  const [openingSourceKey, setOpeningSourceKey] = useState<string | null>(null);
+
+  // Course Folder & Subdeck tree UI state
+  const [collapsedFolders, setCollapsedFolders] = useState<Record<string, boolean>>({});
+  const [collapsedDecks, setCollapsedDecks] = useState<Record<string, boolean>>({});
+  const [creatingFolder, setCreatingFolder] = useState(false);
+  const [newFolderName, setNewFolderName] = useState('');
+  const [renamingFolderId, setRenamingFolderId] = useState<string | null>(null);
+  const [renameFolderDraft, setRenameFolderDraft] = useState('');
+  const [movingDeckId, setMovingDeckId] = useState<string | null>(null);
+  const [moveFolderDraft, setMoveFolderDraft] = useState<string>('');
+  const [moveParentDraft, setMoveParentDraft] = useState<string>('');
 
   // Quiz state
   const [selectedOptions, setSelectedOptions] = useState<Record<string, number>>({});
@@ -107,6 +170,24 @@ export function StudyWorkspace({
     return () => window.removeEventListener('keydown', handleKey);
   }, [tab, activeDeck]);
 
+  // Reset per-card spoiler reveal state when navigating to a different card or deck
+  useEffect(() => {
+    setFrontSourceRevealed(false);
+  }, [cardIndex, activeDeck?.id]);
+
+  const handleOpenSource = async (citation: SourceCitation, keyId?: string) => {
+    const busyKey = keyId ?? citation.fileId;
+    setOpeningSourceKey(busyKey);
+    try {
+      const result = await openSourceCitation(citation, activeDeck?.sourceFiles ?? []);
+      if (result.mode === 'preview') {
+        setSourcePreview(result);
+      }
+    } finally {
+      setOpeningSourceKey(null);
+    }
+  };
+
   if (!activeDeck) {
     return (
       <section className="mx-auto max-w-2xl px-6 py-16 text-center">
@@ -118,7 +199,7 @@ export function StudyWorkspace({
         </p>
         <button
           type="button"
-          onClick={onOpenNewDeck}
+          onClick={() => onOpenNewDeck()}
           className="mt-6 rounded-lg bg-blue-700 px-5 py-2.5 text-sm font-medium text-white hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500"
         >
           Create First Study Deck
@@ -153,28 +234,54 @@ export function StudyWorkspace({
     setGradingQuestionId(questionId);
     try {
       if (settings.provider === 'cloud') {
-        const resp = await fetch('/api/study/grade', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ prompt, rubric, answer }),
-        });
-        if (resp.ok) {
-          const data = (await resp.json()) as {
-            scorePct: number;
-            feedback: string;
-            missingPoints?: string[];
-            modelUsed?: string;
-          };
-          setFreeGrades((prev) => ({
-            ...prev,
-            [questionId]: {
-              scorePct: data.scorePct,
-              feedback: data.feedback,
-              missingPoints: data.missingPoints ?? [],
-              grader: data.modelUsed ?? 'Gemini 4 Hydrogen',
-            },
-          }));
-          return;
+        if (isTauriRuntime()) {
+          const apiKey = await resolveDesktopGeminiApiKey();
+          if (apiKey) {
+            try {
+              const data = await gradeFreeResponseDirect({
+                apiKey,
+                prompt,
+                rubric,
+                answer,
+              });
+              setFreeGrades((prev) => ({
+                ...prev,
+                [questionId]: {
+                  scorePct: data.scorePct,
+                  feedback: data.feedback,
+                  missingPoints: data.missingPoints,
+                  grader: data.modelUsed,
+                },
+              }));
+              return;
+            } catch {
+              // Fall through to deterministic offline rubric evaluator
+            }
+          }
+        } else {
+          const resp = await fetch('/api/study/grade', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ prompt, rubric, answer }),
+          });
+          if (resp.ok) {
+            const data = (await resp.json()) as {
+              scorePct: number;
+              feedback: string;
+              missingPoints?: string[];
+              modelUsed?: string;
+            };
+            setFreeGrades((prev) => ({
+              ...prev,
+              [questionId]: {
+                scorePct: data.scorePct,
+                feedback: data.feedback,
+                missingPoints: data.missingPoints ?? [],
+                grader: data.modelUsed ?? 'Gemini 4 Hydrogen',
+              },
+            }));
+            return;
+          }
         }
       }
       // Deterministic offline rubric overlap evaluation for local mode or offline fallback
@@ -208,72 +315,481 @@ export function StudyWorkspace({
       ? `Cloud · ${settings.workload === 'reasoning' ? settings.cloudReasoningModel : settings.cloudWorkhorseModel}`
       : `Local · ${settings.workload === 'reasoning' ? settings.localReasoningModel : settings.localWorkhorseModel}`;
 
-  return (
-    <div className="mx-auto flex w-full max-w-[1440px] flex-col lg:flex-row">
-      {/* Left Deck Sidebar */}
-      <aside className="w-full shrink-0 border-b border-slate-200 bg-white lg:min-h-[calc(100vh-3.5rem)] lg:w-72 lg:border-r lg:border-b-0 dark:border-slate-800 dark:bg-slate-950">
-        <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
-          <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-            Study Decks ({decks.length})
-          </span>
-          <button
-            type="button"
-            onClick={onToggleDarkMode}
-            aria-label={darkMode ? 'Switch to light theme' : 'Switch to dark theme'}
-            className="inline-flex h-8 w-8 items-center justify-center rounded-md text-slate-600 hover:bg-slate-100 hover:text-slate-950 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white"
-          >
-            {darkMode ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-          </button>
-        </div>
+  const folderGroups = useMemo(() => buildDeckTree(folders, decks), [folders, decks]);
+  const breadcrumb = useMemo(
+    () => getDeckBreadcrumb(folders, decks, activeDeck),
+    [folders, decks, activeDeck]
+  );
+  const directSubdecks = useMemo(
+    () => getDirectSubdecks(decks, activeDeck.id),
+    [decks, activeDeck.id]
+  );
 
-        <ul className="divide-y divide-slate-100 dark:divide-slate-900">
-          {decks.map((deck) => {
-            const isSelected = deck.id === activeDeck.id;
-            const m = calculateDeckMastery(deck);
-            return (
-              <li key={deck.id} className="group relative">
+  const handleSubmitNewFolder = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newFolderName.trim()) return;
+    onCreateFolder(newFolderName.trim());
+    setNewFolderName('');
+    setCreatingFolder(false);
+  };
+
+  const handleOpenMoveDrawer = (deck: StudyDeck) => {
+    if (movingDeckId === deck.id) {
+      setMovingDeckId(null);
+      return;
+    }
+    setMovingDeckId(deck.id);
+    setMoveFolderDraft(deck.folderId ?? '');
+    setMoveParentDraft(deck.parentDeckId ?? '');
+  };
+
+  const handleApplyMove = (deckId: string) => {
+    onMoveDeck(deckId, moveFolderDraft || null, moveParentDraft || null);
+    setMovingDeckId(null);
+  };
+
+  const renderDeckNode = (node: DeckTreeNode) => {
+    const { deck, depth, children, subdeckCount } = node;
+    const isSelected = deck.id === activeDeck.id;
+    const m = calculateDeckMastery(deck);
+    const hasChildren = children.length > 0;
+    const isCollapsed = Boolean(collapsedDecks[deck.id]);
+    const isMoving = movingDeckId === deck.id;
+    const validParents = isMoving
+      ? getValidParentCandidates(decks, deck.id)
+      : [];
+
+    return (
+      <li key={deck.id}>
+        <div
+          className={`group relative transition-colors ${
+            isSelected
+              ? 'bg-blue-50/80 dark:bg-blue-950/35'
+              : 'hover:bg-slate-50 dark:hover:bg-slate-900/60'
+          }`}
+          style={{ paddingLeft: `${12 + Math.min(depth, 4) * 16}px` }}
+        >
+          <div className="flex items-start gap-1 py-2.5 pr-2">
+            {hasChildren ? (
+              <button
+                type="button"
+                onClick={() =>
+                  setCollapsedDecks((prev) => ({
+                    ...prev,
+                    [deck.id]: !prev[deck.id],
+                  }))
+                }
+                aria-label={isCollapsed ? `Expand subdecks of ${deck.title}` : `Collapse subdecks of ${deck.title}`}
+                className="mt-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+              >
+                {isCollapsed ? (
+                  <ChevronRight className="h-3.5 w-3.5" />
+                ) : (
+                  <ChevronDown className="h-3.5 w-3.5" />
+                )}
+              </button>
+            ) : (
+              <span className="mt-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center text-slate-300 dark:text-slate-700">
+                {depth > 0 ? <CornerDownRight className="h-3 w-3" aria-hidden="true" /> : null}
+              </span>
+            )}
+
+            <button
+              type="button"
+              onClick={() => onSelectDeck(deck.id)}
+              aria-current={isSelected ? 'true' : undefined}
+              className="min-w-0 flex-1 text-left"
+            >
+              <div className="truncate text-sm font-semibold text-slate-950 dark:text-slate-100">
+                {deck.title}
+              </div>
+              <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                <span className="font-mono tabular-nums">{deck.flashcards.length}c</span>
+                <span aria-hidden="true">·</span>
+                <span className="font-mono tabular-nums">{deck.quiz.length}q</span>
+                <span aria-hidden="true">·</span>
+                <span className="font-mono tabular-nums">{m.masteryPercent}%</span>
+                {subdeckCount > 0 && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-medium text-blue-700 dark:text-blue-400">
+                      {subdeckCount} subdeck{subdeckCount === 1 ? '' : 's'}
+                    </span>
+                  </>
+                )}
+              </div>
+            </button>
+
+            <div className="flex shrink-0 items-center gap-0.5 opacity-80 transition-opacity group-hover:opacity-100">
+              <button
+                type="button"
+                title="Add subdeck"
+                aria-label={`Add subdeck under '${deck.title}'`}
+                onClick={() =>
+                  onOpenNewDeck({
+                    folderId: deck.folderId ?? null,
+                    parentDeckId: deck.id,
+                  })
+                }
+                className="inline-flex h-6 w-6 items-center justify-center rounded text-slate-400 hover:bg-blue-50 hover:text-blue-700 dark:hover:bg-blue-950/60 dark:hover:text-blue-300"
+              >
+                <Plus className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                title="Move to folder or parent deck"
+                aria-label={`Move deck '${deck.title}'`}
+                onClick={() => handleOpenMoveDrawer(deck)}
+                className="inline-flex h-6 w-6 items-center justify-center rounded text-slate-400 hover:bg-slate-200/70 hover:text-slate-800 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+              >
+                <FolderInput className="h-3.5 w-3.5" />
+              </button>
+              {decks.length > 1 && (
                 <button
                   type="button"
-                  onClick={() => onSelectDeck(deck.id)}
-                  aria-current={isSelected ? 'true' : undefined}
-                  className={`w-full px-5 py-3.5 text-left transition-colors ${
-                    isSelected
-                      ? 'bg-blue-50/70 dark:bg-blue-950/30'
-                      : 'hover:bg-slate-50 dark:hover:bg-slate-900/60'
-                  }`}
+                  title="Delete deck"
+                  onClick={() => onDeleteDeck(deck.id)}
+                  aria-label={`Delete deck '${deck.title}'`}
+                  className="inline-flex h-6 w-6 items-center justify-center rounded text-slate-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/50 dark:hover:text-red-400"
                 >
-                  <div className="pr-7 text-sm font-semibold text-slate-950 dark:text-slate-100">
-                    {deck.title}
-                  </div>
-                  <div className="mt-1 flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
-                    <span>{deck.subject}</span>
-                    <span aria-hidden="true">·</span>
-                    <span className="font-mono tabular-nums">{deck.flashcards.length} cards</span>
-                    <span aria-hidden="true">·</span>
-                    <span className="font-mono tabular-nums">{m.masteryPercent}%</span>
-                  </div>
+                  <Trash2 className="h-3.5 w-3.5" />
                 </button>
-                {decks.length > 1 && (
-                  <button
-                    type="button"
-                    onClick={() => onDeleteDeck(deck.id)}
-                    aria-label={`Delete deck '${deck.title}'`}
-                    className="absolute top-3.5 right-3 inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-400 opacity-70 transition-opacity hover:bg-red-50 hover:text-red-600 group-hover:opacity-100 dark:hover:bg-red-950/50 dark:hover:text-red-400"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
+              )}
+            </div>
+          </div>
+
+          {isMoving && (
+            <div className="mb-2.5 mr-3 ml-5 space-y-2 rounded-lg border border-slate-200 bg-white p-2.5 text-xs shadow-xs dark:border-slate-700 dark:bg-slate-900">
+              <div>
+                <label className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                  Course Folder
+                </label>
+                <select
+                  value={moveFolderDraft}
+                  onChange={(e) => {
+                    setMoveFolderDraft(e.target.value);
+                    setMoveParentDraft('');
+                  }}
+                  aria-label="Move deck to course folder"
+                  className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                >
+                  <option value="">Unfiled</option>
+                  {folders.map((f) => (
+                    <option key={f.id} value={f.id}>
+                      {f.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                  Parent Deck (Optional Subdeck)
+                </label>
+                <select
+                  value={moveParentDraft}
+                  onChange={(e) => {
+                    const pid = e.target.value;
+                    setMoveParentDraft(pid);
+                    if (pid) {
+                      const parent = decks.find((d) => d.id === pid);
+                      if (parent) setMoveFolderDraft(parent.folderId ?? '');
+                    }
+                  }}
+                  aria-label="Set parent deck"
+                  className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                >
+                  <option value="">None (Top-level deck)</option>
+                  {validParents.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.title}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="flex justify-end gap-1.5 pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => setMovingDeckId(null)}
+                  className="rounded px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleApplyMove(deck.id)}
+                  className="rounded bg-blue-700 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-blue-800 dark:bg-blue-600"
+                >
+                  Save
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {hasChildren && !isCollapsed && (
+          <ul className="border-l border-slate-200/80 dark:border-slate-800/80" style={{ marginLeft: `${20 + Math.min(depth, 4) * 16}px` }}>
+            {children.map((child) => renderDeckNode(child))}
+          </ul>
+        )}
+      </li>
+    );
+  };
+
+  return (
+    <div className="mx-auto flex w-full max-w-[1440px] flex-col lg:flex-row">
+      {/* Left Course Folder & Subdeck Library Sidebar */}
+      <aside className="w-full shrink-0 border-b border-slate-200 bg-white lg:min-h-[calc(100vh-3.5rem)] lg:w-80 lg:border-r lg:border-b-0 dark:border-slate-800 dark:bg-slate-950">
+        <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3 dark:border-slate-800">
+          <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+            Courses & Decks ({decks.length})
+          </span>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setCreatingFolder((prev) => !prev)}
+              aria-label="Create new course folder"
+              title="New Course Folder"
+              className="inline-flex h-8 items-center gap-1 rounded-md px-2 text-xs font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-950 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white"
+            >
+              <FolderPlus className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Folder</span>
+            </button>
+            <button
+              type="button"
+              onClick={onToggleDarkMode}
+              aria-label={darkMode ? 'Switch to light theme' : 'Switch to dark theme'}
+              className="inline-flex h-8 w-8 items-center justify-center rounded-md text-slate-600 hover:bg-slate-100 hover:text-slate-950 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white"
+            >
+              {darkMode ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+            </button>
+          </div>
+        </div>
+
+        {creatingFolder && (
+          <form
+            onSubmit={handleSubmitNewFolder}
+            className="border-b border-slate-200 bg-slate-50/80 p-3 dark:border-slate-800 dark:bg-slate-900/60"
+          >
+            <label
+              htmlFor="new-folder-name-input"
+              className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-400"
+            >
+              New Course Folder
+            </label>
+            <div className="flex items-center gap-1.5">
+              <input
+                id="new-folder-name-input"
+                type="text"
+                autoFocus
+                value={newFolderName}
+                onChange={(e) => setNewFolderName(e.target.value)}
+                placeholder="e.g. CMPT 201 — Systems"
+                className="min-w-0 flex-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+              <button
+                type="submit"
+                className="rounded-md bg-blue-700 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-blue-800 dark:bg-blue-600"
+              >
+                Add
+              </button>
+              <button
+                type="button"
+                aria-label="Cancel creating folder"
+                onClick={() => {
+                  setCreatingFolder(false);
+                  setNewFolderName('');
+                }}
+                className="inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-800"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </form>
+        )}
+
+        <div className="divide-y divide-slate-100 dark:divide-slate-900">
+          {folderGroups.map((group) => {
+            const groupKey = group.folder?.id ?? '__unfiled__';
+            const isCollapsed = Boolean(collapsedFolders[groupKey]);
+            const isRenaming = group.folder && renamingFolderId === group.folder.id;
+
+            return (
+              <section key={groupKey} aria-label={group.folder ? group.folder.name : 'Unfiled Decks'}>
+                <div className="group flex items-center justify-between gap-1 bg-slate-50/70 px-3 py-2 dark:bg-slate-900/40">
+                  {isRenaming && group.folder ? (
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        onRenameFolder(group.folder!.id, renameFolderDraft);
+                        setRenamingFolderId(null);
+                      }}
+                      className="flex min-w-0 flex-1 items-center gap-1"
+                    >
+                      <input
+                        type="text"
+                        autoFocus
+                        value={renameFolderDraft}
+                        onChange={(e) => setRenameFolderDraft(e.target.value)}
+                        aria-label="Rename course folder"
+                        className="min-w-0 flex-1 rounded border border-blue-500 bg-white px-2 py-0.5 text-xs text-slate-900 focus:outline-none dark:bg-slate-950 dark:text-slate-100"
+                      />
+                      <button
+                        type="submit"
+                        aria-label="Save folder name"
+                        className="inline-flex h-6 w-6 items-center justify-center rounded text-emerald-700 hover:bg-emerald-50 dark:text-emerald-400"
+                      >
+                        <Check className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        aria-label="Cancel rename"
+                        onClick={() => setRenamingFolderId(null)}
+                        className="inline-flex h-6 w-6 items-center justify-center rounded text-slate-400 hover:bg-slate-200 dark:hover:bg-slate-800"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </form>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setCollapsedFolders((prev) => ({
+                            ...prev,
+                            [groupKey]: !prev[groupKey],
+                          }))
+                        }
+                        className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                      >
+                        {isCollapsed ? (
+                          <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                        ) : (
+                          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                        )}
+                        {group.folder ? (
+                          isCollapsed ? (
+                            <Folder className="h-3.5 w-3.5 shrink-0 text-blue-600 dark:text-blue-400" />
+                          ) : (
+                            <FolderOpen className="h-3.5 w-3.5 shrink-0 text-blue-600 dark:text-blue-400" />
+                          )
+                        ) : (
+                          <Layers className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                        )}
+                        <span className="truncate text-xs font-semibold text-slate-800 dark:text-slate-200">
+                          {group.folder ? group.folder.name : 'Unfiled Decks'}
+                        </span>
+                        <span className="shrink-0 font-mono text-[11px] text-slate-400 tabular-nums">
+                          ({group.totalDecks})
+                        </span>
+                      </button>
+
+                      <div className="flex shrink-0 items-center gap-0.5 opacity-80 transition-opacity group-hover:opacity-100">
+                        <button
+                          type="button"
+                          title={group.folder ? `New deck in ${group.folder.name}` : 'New unfiled deck'}
+                          aria-label={group.folder ? `Add deck to ${group.folder.name}` : 'Add unfiled deck'}
+                          onClick={() =>
+                            onOpenNewDeck({
+                              folderId: group.folder?.id ?? null,
+                              parentDeckId: null,
+                            })
+                          }
+                          className="inline-flex h-6 w-6 items-center justify-center rounded text-slate-400 hover:bg-blue-50 hover:text-blue-700 dark:hover:bg-blue-950/60 dark:hover:text-blue-300"
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                        </button>
+                        {group.folder && (
+                          <>
+                            <button
+                              type="button"
+                              title="Rename folder"
+                              aria-label={`Rename folder '${group.folder.name}'`}
+                              onClick={() => {
+                                setRenamingFolderId(group.folder!.id);
+                                setRenameFolderDraft(group.folder!.name);
+                              }}
+                              className="inline-flex h-6 w-6 items-center justify-center rounded text-slate-400 hover:bg-slate-200 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                            >
+                              <Pencil className="h-3 w-3" />
+                            </button>
+                            <button
+                              type="button"
+                              title="Delete folder (keeps decks)"
+                              aria-label={`Delete folder '${group.folder.name}'`}
+                              onClick={() => onDeleteFolder(group.folder!.id)}
+                              className="inline-flex h-6 w-6 items-center justify-center rounded text-slate-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/50 dark:hover:text-red-400"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </>
+                  )}
+                </div>
+
+                {!isCollapsed && (
+                  group.roots.length > 0 ? (
+                    <ul className="divide-y divide-slate-100/70 dark:divide-slate-900/70">
+                      {group.roots.map((node) => renderDeckNode(node))}
+                    </ul>
+                  ) : (
+                    <div className="px-8 py-3 text-xs text-slate-400 dark:text-slate-500">
+                      No decks yet —{' '}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onOpenNewDeck({
+                            folderId: group.folder?.id ?? null,
+                            parentDeckId: null,
+                          })
+                        }
+                        className="font-medium text-blue-700 hover:underline dark:text-blue-400"
+                      >
+                        add deck
+                      </button>
+                    </div>
+                  )
                 )}
-              </li>
+              </section>
             );
           })}
-        </ul>
+        </div>
       </aside>
 
       {/* Main Study Viewport */}
       <main className="min-w-0 flex-1 px-4 py-6 sm:px-8 lg:py-8">
-        {/* Contextual Header & Mode Switcher */}
+        {/* Contextual Header, Breadcrumb & Mode Switcher */}
         <div className="flex flex-col justify-between gap-4 border-b border-slate-200 pb-5 sm:flex-row sm:items-end dark:border-slate-800">
           <div className="min-w-0">
+            {(breadcrumb.folder || breadcrumb.ancestors.length > 0) && (
+              <nav
+                aria-label="Deck hierarchy breadcrumb"
+                className="mb-1.5 flex flex-wrap items-center gap-1 text-xs text-slate-500 dark:text-slate-400"
+              >
+                {breadcrumb.folder && (
+                  <span className="inline-flex items-center gap-1 font-medium text-slate-700 dark:text-slate-300">
+                    <Folder className="h-3 w-3 text-blue-600 dark:text-blue-400" aria-hidden="true" />
+                    <span>{breadcrumb.folder.name}</span>
+                  </span>
+                )}
+                {breadcrumb.ancestors.map((ancestor) => (
+                  <span key={ancestor.id} className="inline-flex items-center gap-1">
+                    <ChevronRight className="h-3 w-3 text-slate-400" aria-hidden="true" />
+                    <button
+                      type="button"
+                      onClick={() => onSelectDeck(ancestor.id)}
+                      className="hover:text-blue-700 hover:underline dark:hover:text-blue-400"
+                    >
+                      {ancestor.title}
+                    </button>
+                  </span>
+                ))}
+                <ChevronRight className="h-3 w-3 text-slate-400" aria-hidden="true" />
+                <span className="text-slate-900 dark:text-slate-100">{activeDeck.title}</span>
+              </nav>
+            )}
+
             <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
               <span>{activeDeck.subject}</span>
               <span aria-hidden="true">·</span>
@@ -285,6 +801,20 @@ export function StudyWorkspace({
                 className="font-medium text-blue-700 hover:underline dark:text-blue-400"
               >
                 {activeRouteLabel}
+              </button>
+              <span aria-hidden="true">·</span>
+              <button
+                type="button"
+                onClick={() =>
+                  onOpenNewDeck({
+                    folderId: activeDeck.folderId ?? null,
+                    parentDeckId: activeDeck.id,
+                  })
+                }
+                className="inline-flex items-center gap-1 font-medium text-slate-700 hover:text-blue-700 dark:text-slate-300 dark:hover:text-blue-400"
+              >
+                <Plus className="h-3 w-3" aria-hidden="true" />
+                <span>Add Subdeck</span>
               </button>
             </div>
             <h1 className="mt-1 font-display text-2xl font-bold tracking-tight text-slate-950 sm:text-3xl dark:text-white">
@@ -358,7 +888,84 @@ export function StudyWorkspace({
           </div>
         </div>
 
+        {/* Direct Subdecks Strip (when current deck contains lecture/week/concept subdecks) */}
+        {directSubdecks.length > 0 && (
+          <div className="border-b border-slate-200 py-3.5 dark:border-slate-800">
+            <div className="mb-2 flex items-center justify-between">
+              <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                Subdecks ({directSubdecks.length})
+              </span>
+              <button
+                type="button"
+                onClick={() =>
+                  onOpenNewDeck({
+                    folderId: activeDeck.folderId ?? null,
+                    parentDeckId: activeDeck.id,
+                  })
+                }
+                className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 hover:underline dark:text-blue-400"
+              >
+                <Plus className="h-3 w-3" aria-hidden="true" />
+                <span>New Subdeck</span>
+              </button>
+            </div>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-3">
+              {directSubdecks.map((sub) => {
+                const sm = calculateDeckMastery(sub);
+                return (
+                  <button
+                    key={sub.id}
+                    type="button"
+                    onClick={() => onSelectDeck(sub.id)}
+                    className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-left transition-colors hover:border-blue-400 dark:border-slate-800 dark:bg-slate-900 dark:hover:border-blue-600"
+                  >
+                    <div className="min-w-0">
+                      <div className="truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
+                        {sub.title}
+                      </div>
+                      <div className="mt-0.5 font-mono text-[11px] text-slate-500 tabular-nums dark:text-slate-400">
+                        {sub.flashcards.length} cards · {sub.quiz.length} quiz · {sm.masteryPercent}%
+                      </div>
+                    </div>
+                    <ChevronRight className="h-4 w-4 shrink-0 text-slate-400" aria-hidden="true" />
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         {/* TAB 1: FLASHCARDS */}
+        {tab === 'flashcards' && !currentCard && (
+          <div className="mt-6 max-w-3xl rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
+            <h3 className="font-display text-base font-semibold text-slate-950 dark:text-white">
+              {directSubdecks.length > 0
+                ? `Organized into ${directSubdecks.length} subdeck${directSubdecks.length === 1 ? '' : 's'}`
+                : 'No flashcards in this deck yet'}
+            </h3>
+            <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
+              {directSubdecks.length > 0
+                ? 'Choose a subdeck below (or from the sidebar) to review its flashcards, quizzes, and concept map.'
+                : 'This deck has no direct flashcards. Add a subdeck or generate new cards to start studying.'}
+            </p>
+            {directSubdecks.length > 0 && (
+              <div className="mt-4 flex flex-wrap gap-2">
+                {directSubdecks.map((sub) => (
+                  <button
+                    key={sub.id}
+                    type="button"
+                    onClick={() => onSelectDeck(sub.id)}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500"
+                  >
+                    <span>Open {sub.title}</span>
+                    <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
         {tab === 'flashcards' && currentCard && (
           <div className="mt-6 max-w-3xl">
             <div className="mb-3 flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
@@ -368,22 +975,124 @@ export function StudyWorkspace({
               <span className="hidden sm:inline">Press Space to flip</span>
             </div>
 
-            <button
-              type="button"
-              onClick={() => setFlipped((prev) => !prev)}
-              aria-label={flipped ? 'Show flashcard question' : 'Reveal flashcard answer'}
-              className="flex min-h-[260px] w-full flex-col justify-between rounded-xl border border-slate-200 bg-white p-8 text-left transition-colors hover:border-slate-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 dark:border-slate-800 dark:bg-slate-900 dark:hover:border-slate-700"
-            >
-              <span className="text-xs font-medium text-blue-700 dark:text-blue-400">
-                {flipped ? 'Answer' : 'Prompt'}
-              </span>
-              <p className="my-6 text-lg leading-relaxed font-medium text-slate-950 sm:text-xl dark:text-slate-100">
-                {flipped ? currentCard.back : currentCard.front}
-              </p>
-              <span className="text-xs text-slate-400 dark:text-slate-500">
-                {flipped ? 'Rate recall strength below to schedule next review' : 'Click card or press Space to reveal answer'}
-              </span>
-            </button>
+            <div className="overflow-hidden rounded-xl border border-slate-200 bg-white transition-colors hover:border-slate-300 dark:border-slate-800 dark:bg-slate-900 dark:hover:border-slate-700">
+              <button
+                type="button"
+                onClick={() => setFlipped((prev) => !prev)}
+                aria-label={flipped ? 'Show flashcard question' : 'Reveal flashcard answer'}
+                className="flex min-h-[240px] w-full flex-col justify-between p-8 text-left focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-blue-600"
+              >
+                <span className="text-xs font-medium text-blue-700 dark:text-blue-400">
+                  {flipped ? 'Answer' : 'Prompt'}
+                </span>
+                <p className="my-6 text-lg leading-relaxed font-medium text-slate-950 sm:text-xl dark:text-slate-100">
+                  {flipped ? currentCard.back : currentCard.front}
+                </p>
+                <span className="text-xs text-slate-400 dark:text-slate-500">
+                  {flipped ? 'Rate recall strength below to schedule next review' : 'Click card or press Space to reveal answer'}
+                </span>
+              </button>
+
+              {currentCard.source && (() => {
+                const source = currentCard.source;
+                const citationLabel = formatSourceCitation(source);
+                const isOpening = openingSourceKey === `fc-${currentCard.id}`;
+
+                return (
+                  <div
+                    aria-label="Flashcard source citation"
+                    onClick={(e) => e.stopPropagation()}
+                    className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 bg-slate-50/75 px-6 py-2.5 text-xs dark:border-slate-800/80 dark:bg-slate-950/50"
+                  >
+                    {!flipped ? (
+                      /* Question (front) face: blurred spoiler pill + inline Show/Hide toggle */
+                      <div className="flex min-w-0 flex-wrap items-center gap-2">
+                        <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                          <FileText className="h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
+                          <span>Source</span>
+                        </span>
+
+                        {frontSourceRevealed ? (
+                          <button
+                            type="button"
+                            disabled={isOpening}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleOpenSource(source, `fc-${currentCard.id}`);
+                            }}
+                            className="inline-flex max-w-full items-center gap-1.5 rounded-md bg-blue-50 px-2.5 py-1 font-mono text-[11px] font-medium text-blue-800 transition-colors hover:bg-blue-100 hover:underline dark:bg-blue-950/50 dark:text-blue-300 dark:hover:bg-blue-950/80"
+                          >
+                            <span className="truncate">{citationLabel}</span>
+                            {isOpening ? (
+                              <Loader2 className="h-3 w-3 shrink-0 animate-spin" aria-hidden="true" />
+                            ) : (
+                              <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+                            )}
+                          </button>
+                        ) : (
+                          <span
+                            data-testid="flashcard-source-spoiler"
+                            className="inline-flex max-w-[260px] items-center rounded-md bg-slate-200/90 px-2.5 py-1 font-mono text-[11px] text-slate-600 select-none dark:bg-slate-800 dark:text-slate-300"
+                          >
+                            <span className="truncate blur-[5px]" aria-hidden="true">
+                              {citationLabel}
+                            </span>
+                            <span className="sr-only">Source citation hidden</span>
+                          </span>
+                        )}
+
+                        <button
+                          type="button"
+                          aria-expanded={frontSourceRevealed}
+                          aria-label={frontSourceRevealed ? 'Hide source citation' : 'Show source citation'}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setFrontSourceRevealed((prev) => !prev);
+                          }}
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 transition-colors hover:border-slate-300 hover:text-slate-950 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:text-white"
+                        >
+                          {frontSourceRevealed ? (
+                            <>
+                              <EyeOff className="h-3 w-3" aria-hidden="true" />
+                              <span>Hide</span>
+                            </>
+                          ) : (
+                            <>
+                              <Eye className="h-3 w-3" aria-hidden="true" />
+                              <span>Show source</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    ) : (
+                      /* Answer (back) face: unmasked and directly clickable */
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                          Source:
+                        </span>
+                        <button
+                          type="button"
+                          disabled={isOpening}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleOpenSource(source, `fc-${currentCard.id}`);
+                          }}
+                          className="inline-flex max-w-full items-center gap-1.5 font-mono text-[11px] font-medium text-blue-700 hover:underline dark:text-blue-400"
+                        >
+                          <FileText className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          <span className="truncate">{citationLabel}</span>
+                          {isOpening ? (
+                            <Loader2 className="h-3 w-3 shrink-0 animate-spin" aria-hidden="true" />
+                          ) : (
+                            <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+                          )}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+            </div>
 
             <div className="mt-5 flex flex-wrap items-center justify-between gap-4">
               <div className="flex items-center gap-2">
@@ -468,6 +1177,38 @@ export function StudyWorkspace({
             safePage * QUIZ_PAGE_SIZE,
             safePage * QUIZ_PAGE_SIZE + QUIZ_PAGE_SIZE
           );
+
+          if (activeDeck.quiz.length === 0) {
+            return (
+              <div className="mt-6 max-w-3xl rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
+                <h3 className="font-display text-base font-semibold text-slate-950 dark:text-white">
+                  {directSubdecks.length > 0
+                    ? `Quiz items live in ${directSubdecks.length} subdeck${directSubdecks.length === 1 ? '' : 's'}`
+                    : 'No quiz questions in this deck'}
+                </h3>
+                <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
+                  {directSubdecks.length > 0
+                    ? 'Open any subdeck below to take its quiz.'
+                    : 'This deck was generated with 0 quiz questions.'}
+                </p>
+                {directSubdecks.length > 0 && (
+                  <div className="mt-4 flex flex-wrap gap-2">
+                    {directSubdecks.map((sub) => (
+                      <button
+                        key={sub.id}
+                        type="button"
+                        onClick={() => onSelectDeck(sub.id)}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500"
+                      >
+                        <span>Quiz: {sub.title}</span>
+                        <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          }
 
           return (
             <div className="mt-6 max-w-3xl space-y-5">
@@ -609,10 +1350,33 @@ export function StudyWorkspace({
 
                       {answered && (
                         <div className="mt-4 border-t border-slate-100 pt-3 text-sm text-slate-600 dark:border-slate-800 dark:text-slate-300">
-                          <span className="font-semibold text-slate-900 dark:text-white">
-                            {isCorrect ? 'Correct: ' : 'Explanation: '}
-                          </span>
-                          {q.explanation}
+                          <div>
+                            <span className="font-semibold text-slate-900 dark:text-white">
+                              {isCorrect ? 'Correct: ' : 'Explanation: '}
+                            </span>
+                            {q.explanation}
+                          </div>
+                          {q.source && (
+                            <div className="mt-2.5 flex items-center gap-1.5 border-t border-slate-100 pt-2 text-xs dark:border-slate-800/80">
+                              <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                                Source:
+                              </span>
+                              <button
+                                type="button"
+                                disabled={openingSourceKey === `q-${q.id}`}
+                                onClick={() => void handleOpenSource(q.source!, `q-${q.id}`)}
+                                className="inline-flex max-w-full items-center gap-1.5 font-mono text-[11px] font-medium text-blue-700 hover:underline dark:text-blue-400"
+                              >
+                                <FileText className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                                <span className="truncate">{formatSourceCitation(q.source)}</span>
+                                {openingSourceKey === `q-${q.id}` ? (
+                                  <Loader2 className="h-3 w-3 shrink-0 animate-spin" aria-hidden="true" />
+                                ) : (
+                                  <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                )}
+                              </button>
+                            </div>
+                          )}
                         </div>
                       )}
                     </article>
@@ -680,6 +1444,27 @@ export function StudyWorkspace({
                           <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">
                             Review terms: {grade.missingPoints.join(' · ')}
                           </p>
+                        )}
+                        {q.source && (
+                          <div className="mt-2.5 flex items-center gap-1.5 border-t border-slate-100 pt-2 text-xs dark:border-slate-800/80">
+                            <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                              Source:
+                            </span>
+                            <button
+                              type="button"
+                              disabled={openingSourceKey === `q-${q.id}`}
+                              onClick={() => void handleOpenSource(q.source!, `q-${q.id}`)}
+                              className="inline-flex max-w-full items-center gap-1.5 font-mono text-[11px] font-medium text-blue-700 hover:underline dark:text-blue-400"
+                            >
+                              <FileText className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                              <span className="truncate">{formatSourceCitation(q.source)}</span>
+                              {openingSourceKey === `q-${q.id}` ? (
+                                <Loader2 className="h-3 w-3 shrink-0 animate-spin" aria-hidden="true" />
+                              ) : (
+                                <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+                              )}
+                            </button>
+                          </div>
                         )}
                       </div>
                     )}
@@ -856,6 +1641,11 @@ export function StudyWorkspace({
           </div>
         )}
       </main>
+
+      <SourcePreviewModal
+        result={sourcePreview}
+        onClose={() => setSourcePreview(null)}
+      />
     </div>
   );
 }

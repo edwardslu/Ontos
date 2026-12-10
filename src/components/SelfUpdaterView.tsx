@@ -17,6 +17,12 @@ import type {
   UpdateScanReport,
   UpdateSeverity,
 } from '../types/quizzedlet.ts';
+import {
+  isTauriRuntime,
+  resolveDesktopGeminiApiKey,
+  tauriScanThirdPartyRegistries,
+} from '../utils/tauriBridge.ts';
+import { generateMigrationPlanDirect } from '../utils/desktopGemini.ts';
 
 interface SelfUpdaterViewProps {
   settings: BackendSettings;
@@ -52,10 +58,16 @@ export function SelfUpdaterView({
     setScanning(true);
     setScanError(null);
     try {
-      const resp = await fetch('/api/updates/scan', { method: 'POST' });
-      const data = (await resp.json()) as UpdateScanReport & { error?: string };
-      if (!resp.ok) {
-        throw new Error(data.error || `Scan failed (HTTP ${resp.status}).`);
+      let data: UpdateScanReport;
+      if (isTauriRuntime()) {
+        data = await tauriScanThirdPartyRegistries();
+      } else {
+        const resp = await fetch('/api/updates/scan', { method: 'POST' });
+        const json = (await resp.json()) as UpdateScanReport & { error?: string };
+        if (!resp.ok) {
+          throw new Error(json.error || `Scan failed (HTTP ${resp.status}).`);
+        }
+        data = json;
       }
       onReportUpdated(data);
       if (!selectedId && data.items.length > 0) {
@@ -108,6 +120,18 @@ export function SelfUpdaterView({
     setPlanning(true);
     setPlanError(null);
     try {
+      if (isTauriRuntime()) {
+        const apiKey = await resolveDesktopGeminiApiKey();
+        if (!apiKey) {
+          throw new Error(
+            'Add a Gemini API key in the Backends tab (or set GEMINI_API_KEY in Windows) to generate an AI migration plan in desktop builds.'
+          );
+        }
+        const plan = await generateMigrationPlanDirect(apiKey, report.items);
+        setMigrationPlan(plan);
+        return;
+      }
+
       const resp = await fetch('/api/updates/migration-plan', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
