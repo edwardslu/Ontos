@@ -23,9 +23,15 @@ import type {
   BackendSettings,
   DeckSourceFileRef,
   OllamaRuntimeState,
+  QuizGenerationConfig,
   StudyDeck,
   StudyFolder,
 } from '../types/quizzedlet.ts';
+import {
+  buildQuizTypePromptInstructions,
+  DEFAULT_QUIZ_CONFIG,
+} from '../utils/quizTypes.ts';
+import { QuizTypeSelector } from './QuizTypeSelector.tsx';
 import {
   ACCEPTED_DOCUMENT_EXTENSIONS,
   extractDocumentFile,
@@ -223,6 +229,7 @@ export function NewDeckModal({
   const [cardCount, setCardCount] = useState(15);
   const [quizCount, setQuizCount] = useState(20);
   const [allowExtendedFlashcards, setAllowExtendedFlashcards] = useState(false);
+  const [quizConfig, setQuizConfig] = useState<QuizGenerationConfig>(DEFAULT_QUIZ_CONFIG);
 
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -700,8 +707,11 @@ export function NewDeckModal({
       ? 'concepts (array of 3-5 {id, label, summary, tier}), edges (array of {from, to, relation}),'
       : 'concepts ([]), edges ([]),';
 
-    const prompt = `Return ONLY valid flat JSON with keys: subject (string), sourceSummary (string), ${conceptClause} flashcards (array of ${batchStep.cardCount} {front, back, conceptId, source: {fileId, fileName, pageOrSlideNumber, sectionLabel}}), quiz (array of ${batchStep.quizCount} {type, prompt, options, correctIndex, rubric, explanation, conceptId, source: {fileId, fileName, pageOrSlideNumber, sectionLabel}}).
-Batch ${batchStep.batchIndex + 1} of ${batchStep.totalBatches} for "${deckTitle}". Use 4 options for mcq items. Whenever "=== Source File: <fileName> [fileId: <id>] ===" or "--- Page N ---" / "--- Slide N ---" markers appear, cite the exact fileId, fileName, and integer pageOrSlideNumber in source.${coverageClause}${avoidClause}
+    const quizRules = buildQuizTypePromptInstructions(batchStep.quizCount, quizConfig);
+    const prompt = `Return ONLY valid flat JSON with keys: subject (string), sourceSummary (string), ${conceptClause} flashcards (array of ${batchStep.cardCount} {front, back, conceptId, source: {fileId, fileName, pageOrSlideNumber, sectionLabel}}), quiz (array of ${batchStep.quizCount} {type, prompt, options, correctIndex, correctBoolean, matchingPairs, acceptedAnswers, rubric, explanation, conceptId, source: {fileId, fileName, pageOrSlideNumber, sectionLabel}}).
+Batch ${batchStep.batchIndex + 1} of ${batchStep.totalBatches} for "${deckTitle}".
+Quiz Requirements: ${quizRules}
+Whenever "=== Source File: <fileName> [fileId: <id>] ===" or "--- Page N ---" / "--- Slide N ---" markers appear, cite the exact fileId, fileName, and integer pageOrSlideNumber in source.${coverageClause}${avoidClause}
 
 Source Material:
 ${sourceText.slice(0, 60000)}`;
@@ -801,6 +811,7 @@ ${sourceText.slice(0, 60000)}`;
         totalBatches: batchStep.totalBatches,
         avoidPrompts: avoidPrompts.slice(-120),
         existingCoverage,
+        quizConfig,
       });
       return {
         payload: res.deck,
@@ -823,6 +834,7 @@ ${sourceText.slice(0, 60000)}`;
         totalBatches: batchStep.totalBatches,
         avoidPrompts: avoidPrompts.slice(-120),
         existingCoverage,
+        quizConfig,
       }),
     });
 
@@ -1020,7 +1032,8 @@ ${sourceText.slice(0, 60000)}`;
             merged,
             segment.title,
             finalModelLabel,
-            segmentSourceRefs
+            segmentSourceRefs,
+            quizConfig.mcqOptionCount
           );
           createdSubdecks.push({
             ...baseSubdeck,
@@ -1161,7 +1174,8 @@ ${sourceText.slice(0, 60000)}`;
             appendToDeck,
             merged,
             finalModelLabel,
-            deckSourceRefs
+            deckSourceRefs,
+            quizConfig.mcqOptionCount
           );
           onDeckExpanded?.(updatedDeck, { autoSelect: !wasMinimized });
           setNotes('');
@@ -1185,7 +1199,8 @@ ${sourceText.slice(0, 60000)}`;
             merged,
             effectiveTitle,
             finalModelLabel,
-            deckSourceRefs
+            deckSourceRefs,
+            quizConfig.mcqOptionCount
           );
           const deck: StudyDeck = {
             ...baseDeck,
@@ -1855,6 +1870,10 @@ ${sourceText.slice(0, 60000)}`;
                   : 'Default 100-card guardrail helps avoid API usage spikes.'}
               </span>
             </div>
+
+            {quizCount > 0 && (
+              <QuizTypeSelector value={quizConfig} onChange={setQuizConfig} />
+            )}
           </div>
 
           {/* Multi-Format Document & Folder Upload Zone + Drag-and-Drop Subdeck Dividers */}

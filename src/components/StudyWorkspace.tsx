@@ -25,7 +25,9 @@ import {
   MoveRight,
   Pencil,
   Plus,
+  RefreshCw,
   RotateCcw,
+  Star,
   Sun,
   Trash2,
   X,
@@ -35,6 +37,7 @@ import type {
   BackendSettings,
   Flashcard,
   MasteryRating,
+  OllamaRuntimeState,
   QuizQuestion,
   SourceCitation,
   StudyDeck,
@@ -59,12 +62,19 @@ import {
   scoreLocalFreeResponse,
 } from '../utils/studyEngine.ts';
 import {
+  getQuizTypeLabel,
+  getShuffledMatchingChoices,
+  scoreFillBlankQuestion,
+  scoreMatchingQuestion,
+} from '../utils/quizTypes.ts';
+import {
   isTauriRuntime,
   resolveDesktopGeminiApiKey,
 } from '../utils/tauriBridge.ts';
 import { gradeFreeResponseDirect } from '../utils/desktopGemini.ts';
 import { SourcePreviewModal } from './SourcePreviewModal.tsx';
 import { ContextMenu, type ContextMenuItem } from './ContextMenu.tsx';
+import { RegenerateQuizModal } from './RegenerateQuizModal.tsx';
 import {
   EditDeckModal,
   FlashcardEditorModal,
@@ -87,8 +97,10 @@ interface StudyWorkspaceProps {
   decks: StudyDeck[];
   activeDeckId: string;
   settings: BackendSettings;
+  ollamaState: OllamaRuntimeState;
   darkMode: boolean;
   onToggleDarkMode: () => void;
+  onUpdateOllamaState: (patch: Partial<OllamaRuntimeState>) => void;
   onSelectDeck: (deckId: string) => void;
   onUpdateDeck: (updated: StudyDeck) => void;
   onDeleteDeck: (deckId: string) => void;
@@ -126,8 +138,10 @@ export function StudyWorkspace({
   decks,
   activeDeckId,
   settings,
+  ollamaState,
   darkMode,
   onToggleDarkMode,
+  onUpdateOllamaState,
   onSelectDeck,
   onUpdateDeck,
   onDeleteDeck,
@@ -192,13 +206,25 @@ export function StudyWorkspace({
 
   // Quiz state
   const [selectedOptions, setSelectedOptions] = useState<Record<string, number>>({});
+  const [trueFalseChoices, setTrueFalseChoices] = useState<Record<string, boolean>>({});
+  const [matchingSelections, setMatchingSelections] = useState<
+    Record<string, Record<number, string>>
+  >({});
+  const [matchingChecked, setMatchingChecked] = useState<
+    Record<string, { correctCount: number; totalCount: number; scorePct: number }>
+  >({});
+  const [fillBlankInputs, setFillBlankInputs] = useState<Record<string, string>>({});
+  const [fillBlankChecked, setFillBlankChecked] = useState<
+    Record<string, { isCorrect: boolean; matchedAnswer: string | null }>
+  >({});
   const [freeResponses, setFreeResponses] = useState<Record<string, string>>({});
   const [gradingQuestionId, setGradingQuestionId] = useState<string | null>(null);
   const [freeGrades, setFreeGrades] = useState<
     Record<string, { scorePct: number; feedback: string; missingPoints: string[]; grader: string }>
   >({});
-  const [quizFilter, setQuizFilter] = useState<'all' | 'unanswered' | 'incorrect'>('all');
+  const [quizFilter, setQuizFilter] = useState<'all' | 'starred' | 'unanswered' | 'incorrect'>('all');
   const [quizPage, setQuizPage] = useState(0);
+  const [regenerateQuizOpen, setRegenerateQuizOpen] = useState(false);
   const QUIZ_PAGE_SIZE = 10;
 
   // Concept graph state
@@ -374,11 +400,45 @@ export function StudyWorkspace({
   };
 
   const mcqStats = useMemo(() => {
-    const mcqs = activeDeck.quiz.filter((q) => q.type === 'mcq');
-    const answered = mcqs.filter((q) => selectedOptions[q.id] !== undefined);
-    const correct = answered.filter((q) => selectedOptions[q.id] === q.correctIndex);
-    return { total: mcqs.length, answered: answered.length, correct: correct.length };
-  }, [activeDeck.quiz, selectedOptions]);
+    let answered = 0;
+    let correct = 0;
+    for (const q of activeDeck.quiz) {
+      if (q.type === 'mcq') {
+        if (selectedOptions[q.id] !== undefined) {
+          answered += 1;
+          if (selectedOptions[q.id] === q.correctIndex) correct += 1;
+        }
+      } else if (q.type === 'true-false') {
+        if (trueFalseChoices[q.id] !== undefined) {
+          answered += 1;
+          if (trueFalseChoices[q.id] === Boolean(q.correctBoolean)) correct += 1;
+        }
+      } else if (q.type === 'matching') {
+        const res = matchingChecked[q.id];
+        if (res) {
+          answered += 1;
+          if (res.scorePct >= 70) correct += 1;
+        }
+      } else if (q.type === 'fill-blank') {
+        const res = fillBlankChecked[q.id];
+        if (res) {
+          answered += 1;
+          if (res.isCorrect) correct += 1;
+        }
+      } else if (freeGrades[q.id]) {
+        answered += 1;
+        if (freeGrades[q.id].scorePct >= 70) correct += 1;
+      }
+    }
+    return { total: activeDeck.quiz.length, answered, correct };
+  }, [
+    activeDeck.quiz,
+    selectedOptions,
+    trueFalseChoices,
+    matchingChecked,
+    fillBlankChecked,
+    freeGrades,
+  ]);
 
   const activeRouteLabel =
     settings.provider === 'cloud'
@@ -519,6 +579,37 @@ export function StudyWorkspace({
       updatedAt: new Date().toISOString().slice(0, 10),
       quiz: activeDeck.quiz.filter((q) => q.id !== questionId),
     });
+  };
+
+  const handleToggleStarQuizQuestion = (questionId: string) => {
+    onUpdateDeck({
+      ...activeDeck,
+      updatedAt: new Date().toISOString().slice(0, 10),
+      quiz: activeDeck.quiz.map((q) =>
+        q.id === questionId ? { ...q, starred: !q.starred } : q
+      ),
+    });
+  };
+
+  const handleQuizRegenerated = (updatedQuiz: QuizQuestion[], modelLabel: string) => {
+    onUpdateDeck({
+      ...activeDeck,
+      updatedAt: new Date().toISOString().slice(0, 10),
+      generatedBy: modelLabel || activeDeck.generatedBy,
+      quiz: updatedQuiz,
+    });
+    // Reset attempt state for newly regenerated questions while leaving starred questions clean
+    setSelectedOptions({});
+    setTrueFalseChoices({});
+    setMatchingSelections({});
+    setMatchingChecked({});
+    setFillBlankInputs({});
+    setFillBlankChecked({});
+    setFreeResponses({});
+    setFreeGrades({});
+    setQuizFilter('all');
+    setQuizPage(0);
+    setTab('quiz');
   };
 
   // --- Drag-and-Drop Helpers ---
@@ -701,6 +792,16 @@ export function StudyWorkspace({
         onSelect: () => onOpenNewDeck({ appendToDeckId: deck.id }),
       },
       {
+        id: 'regenerate-quiz',
+        label: 'Regenerate Quiz…',
+        icon: <RefreshCw className="h-3.5 w-3.5" />,
+        onSelect: () => {
+          onSelectDeck(deck.id);
+          setTab('quiz');
+          setRegenerateQuizOpen(true);
+        },
+      },
+      {
         id: 'add-subdeck',
         label: 'Add Subdeck…',
         icon: <Plus className="h-3.5 w-3.5" />,
@@ -840,8 +941,22 @@ export function StudyWorkspace({
       open: true,
       x: e.clientX,
       y: e.clientY,
-      heading: `Question ${idx + 1}`,
+      heading: `Question ${idx + 1} · ${getQuizTypeLabel(question.type)}`,
       items: [
+        {
+          id: 'star-quiz',
+          label: question.starred
+            ? 'Unstar Question (Allow Regeneration)'
+            : 'Star / Keep Question on Regenerate',
+          icon: (
+            <Star
+              className={`h-3.5 w-3.5 ${
+                question.starred ? 'fill-amber-500 text-amber-500' : ''
+              }`}
+            />
+          ),
+          onSelect: () => handleToggleStarQuizQuestion(question.id),
+        },
         {
           id: 'edit-quiz',
           label: 'Edit Question…',
@@ -1897,17 +2012,41 @@ export function StudyWorkspace({
 
         {/* TAB 2: QUIZ */}
         {tab === 'quiz' && (() => {
+          const isQuestionAnswered = (q: QuizQuestion): boolean => {
+            if (q.type === 'mcq') return selectedOptions[q.id] !== undefined;
+            if (q.type === 'true-false') return trueFalseChoices[q.id] !== undefined;
+            if (q.type === 'matching') return Boolean(matchingChecked[q.id]);
+            if (q.type === 'fill-blank') return Boolean(fillBlankChecked[q.id]);
+            return Boolean(freeGrades[q.id]);
+          };
+
+          const isQuestionIncorrect = (q: QuizQuestion): boolean => {
+            if (q.type === 'mcq') {
+              return selectedOptions[q.id] !== undefined && selectedOptions[q.id] !== q.correctIndex;
+            }
+            if (q.type === 'true-false') {
+              return (
+                trueFalseChoices[q.id] !== undefined &&
+                trueFalseChoices[q.id] !== Boolean(q.correctBoolean)
+              );
+            }
+            if (q.type === 'matching') {
+              return Boolean(matchingChecked[q.id] && matchingChecked[q.id].scorePct < 70);
+            }
+            if (q.type === 'fill-blank') {
+              return Boolean(fillBlankChecked[q.id] && !fillBlankChecked[q.id].isCorrect);
+            }
+            return Boolean(freeGrades[q.id] && freeGrades[q.id].scorePct < 70);
+          };
+
+          const starredCount = activeDeck.quiz.filter((q) => Boolean(q.starred)).length;
+
           const filteredQuiz = activeDeck.quiz
             .map((q, originalIdx) => ({ q, originalIdx }))
             .filter(({ q }) => {
-              if (quizFilter === 'unanswered') {
-                return q.type === 'mcq' ? selectedOptions[q.id] === undefined : !freeGrades[q.id];
-              }
-              if (quizFilter === 'incorrect') {
-                return q.type === 'mcq'
-                  ? selectedOptions[q.id] !== undefined && selectedOptions[q.id] !== q.correctIndex
-                  : Boolean(freeGrades[q.id] && freeGrades[q.id].scorePct < 70);
-              }
+              if (quizFilter === 'starred') return Boolean(q.starred);
+              if (quizFilter === 'unanswered') return !isQuestionAnswered(q);
+              if (quizFilter === 'incorrect') return isQuestionIncorrect(q);
               return true;
             });
 
@@ -1917,6 +2056,90 @@ export function StudyWorkspace({
             safePage * QUIZ_PAGE_SIZE,
             safePage * QUIZ_PAGE_SIZE + QUIZ_PAGE_SIZE
           );
+
+          const renderQuizCardHeader = (q: QuizQuestion, idx: number) => (
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-slate-500 dark:text-slate-400">
+                <span>
+                  Question {idx + 1} of {activeDeck.quiz.length} · {getQuizTypeLabel(q.type)}
+                  {q.type === 'mcq' && q.options ? ` (${q.options.length} choices)` : ''}
+                </span>
+                {q.starred && (
+                  <span className="inline-flex items-center gap-1 rounded-md bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-800 dark:bg-amber-950/50 dark:text-amber-300">
+                    <Star className="h-3 w-3 fill-amber-500 text-amber-500" aria-hidden="true" />
+                    <span>Kept on regenerate</span>
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  aria-pressed={Boolean(q.starred)}
+                  aria-label={
+                    q.starred
+                      ? `Unstar question ${idx + 1}`
+                      : `Star question ${idx + 1} to keep on regenerate`
+                  }
+                  title={
+                    q.starred
+                      ? 'Starred — kept during quiz regeneration (click to unstar)'
+                      : 'Star / save question to keep during quiz regeneration'
+                  }
+                  onClick={() => handleToggleStarQuizQuestion(q.id)}
+                  className={`inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors ${
+                    q.starred
+                      ? 'bg-amber-50 text-amber-600 hover:bg-amber-100 dark:bg-amber-950/40 dark:text-amber-400'
+                      : 'text-slate-400 hover:bg-amber-50 hover:text-amber-600 dark:hover:bg-amber-950/40 dark:hover:text-amber-400'
+                  }`}
+                >
+                  <Star
+                    className={`h-3.5 w-3.5 ${q.starred ? 'fill-amber-500 text-amber-500' : ''}`}
+                  />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setQuizEditor({ open: true, question: q })}
+                  aria-label={`Edit question ${idx + 1}`}
+                  title="Edit question"
+                  className="inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-400 hover:bg-slate-100 hover:text-slate-800 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                >
+                  <Pencil className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleDeleteQuizQuestion(q.id)}
+                  aria-label={`Delete question ${idx + 1}`}
+                  title="Delete question"
+                  className="inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/50 dark:hover:text-red-400"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          );
+
+          const renderQuizSourceFooter = (q: QuizQuestion) =>
+            q.source ? (
+              <div className="mt-2.5 flex items-center gap-1.5 border-t border-slate-100 pt-2 text-xs dark:border-slate-800/80">
+                <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                  Source:
+                </span>
+                <button
+                  type="button"
+                  disabled={openingSourceKey === `q-${q.id}`}
+                  onClick={() => void handleOpenSource(q.source!, `q-${q.id}`)}
+                  className="inline-flex max-w-full items-center gap-1.5 font-mono text-[11px] font-medium text-blue-700 hover:underline dark:text-blue-400"
+                >
+                  <FileText className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span className="truncate">{formatSourceCitation(q.source)}</span>
+                  {openingSourceKey === `q-${q.id}` ? (
+                    <Loader2 className="h-3 w-3 shrink-0 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+                  )}
+                </button>
+              </div>
+            ) : null;
 
           if (activeDeck.quiz.length === 0) {
             return (
@@ -1928,8 +2151,8 @@ export function StudyWorkspace({
                 </h3>
                 <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
                   {directSubdecks.length > 0
-                    ? 'Open any subdeck below to take its quiz.'
-                    : 'This deck was generated with 0 quiz questions.'}
+                    ? 'Open any subdeck below or generate a fresh quiz for this deck.'
+                    : 'Generate a fresh quiz with your chosen question formats or add a question manually.'}
                 </p>
                 <div className="mt-4 flex flex-wrap gap-2">
                   {directSubdecks.map((sub) => (
@@ -1945,6 +2168,14 @@ export function StudyWorkspace({
                   ))}
                   <button
                     type="button"
+                    onClick={() => setRegenerateQuizOpen(true)}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Generate Quiz</span>
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => setQuizEditor({ open: true, question: null })}
                     className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
                   >
@@ -1958,12 +2189,13 @@ export function StudyWorkspace({
 
           return (
             <div className="mt-6 max-w-3xl space-y-5">
-              {/* Filter, Pagination, Add & Reset Bar */}
+              {/* Filter, Regenerate, Pagination, Add & Reset Bar */}
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="inline-flex items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-900">
+                <div className="inline-flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-900">
                   {(
                     [
                       { id: 'all', label: `All (${activeDeck.quiz.length})` },
+                      { id: 'starred', label: `Starred (${starredCount})` },
                       { id: 'unanswered', label: 'Unanswered' },
                       { id: 'incorrect', label: 'Needs Review' },
                     ] as const
@@ -1986,11 +2218,19 @@ export function StudyWorkspace({
                   ))}
                 </div>
 
-                <div className="flex flex-wrap items-center gap-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setRegenerateQuizOpen(true)}
+                    className="inline-flex items-center gap-1.5 rounded-md bg-blue-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Regenerate Quiz</span>
+                  </button>
                   <button
                     type="button"
                     onClick={() => setQuizEditor({ open: true, question: null })}
-                    className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:border-slate-300 hover:text-slate-950 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300 dark:hover:text-white"
+                    className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:border-slate-300 hover:text-slate-950 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300 dark:hover:text-white"
                   >
                     <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                     <span>Add Question</span>
@@ -2023,14 +2263,19 @@ export function StudyWorkspace({
                     type="button"
                     onClick={() => {
                       setSelectedOptions({});
+                      setTrueFalseChoices({});
+                      setMatchingSelections({});
+                      setMatchingChecked({});
+                      setFillBlankInputs({});
+                      setFillBlankChecked({});
                       setFreeResponses({});
                       setFreeGrades({});
                       setQuizFilter('all');
                       setQuizPage(0);
                     }}
-                    className="text-xs font-medium text-slate-600 hover:text-slate-950 dark:text-slate-400 dark:hover:text-white"
+                    className="px-1.5 text-xs font-medium text-slate-600 hover:text-slate-950 dark:text-slate-400 dark:hover:text-white"
                   >
-                    Reset Quiz
+                    Reset
                   </button>
                 </div>
               </div>
@@ -2042,6 +2287,7 @@ export function StudyWorkspace({
               )}
 
               {pageItems.map(({ q, originalIdx: idx }) => {
+                // 1. MULTIPLE CHOICE
                 if (q.type === 'mcq' && q.options) {
                   const chosen = selectedOptions[q.id];
                   const answered = chosen !== undefined;
@@ -2050,34 +2296,16 @@ export function StudyWorkspace({
                   return (
                     <article
                       key={q.id}
+                      data-quiz-id={q.id}
+                      data-quiz-card-type="mcq"
                       onContextMenu={(e) => openQuizContextMenu(e, q, idx)}
-                      className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900"
+                      className={`rounded-xl border bg-white p-6 dark:bg-slate-900 ${
+                        q.starred
+                          ? 'border-amber-300 dark:border-amber-800/80'
+                          : 'border-slate-200 dark:border-slate-800'
+                      }`}
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                          Question {idx + 1} of {activeDeck.quiz.length} · Multiple Choice
-                        </div>
-                        <div className="flex items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => setQuizEditor({ open: true, question: q })}
-                            aria-label={`Edit question ${idx + 1}`}
-                            title="Edit question"
-                            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-400 hover:bg-slate-100 hover:text-slate-800 dark:hover:bg-slate-800 dark:hover:text-slate-200"
-                          >
-                            <Pencil className="h-3.5 w-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteQuizQuestion(q.id)}
-                            aria-label={`Delete question ${idx + 1}`}
-                            title="Delete question"
-                            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/50 dark:hover:text-red-400"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
-                      </div>
+                      {renderQuizCardHeader(q, idx)}
                       <h2 className="mt-1.5 text-base font-semibold text-slate-950 dark:text-white">
                         {q.prompt}
                       </h2>
@@ -2087,6 +2315,7 @@ export function StudyWorkspace({
                           const selected = chosen === optIdx;
                           const rightOpt = answered && optIdx === q.correctIndex;
                           const wrongOpt = answered && selected && optIdx !== q.correctIndex;
+                          const letter = String.fromCharCode(65 + optIdx);
 
                           let styleClass =
                             'border-slate-200 bg-slate-50/50 text-slate-800 hover:border-slate-300 dark:border-slate-800 dark:bg-slate-950/50 dark:text-slate-200 dark:hover:border-slate-700';
@@ -2105,17 +2334,22 @@ export function StudyWorkspace({
                               onClick={() =>
                                 setSelectedOptions((prev) => ({ ...prev, [q.id]: optIdx }))
                               }
-                              className={`flex w-full items-center justify-between rounded-lg border px-4 py-3 text-left text-sm transition-colors ${styleClass}`}
+                              className={`flex w-full items-center justify-between gap-3 rounded-lg border px-4 py-3 text-left text-sm transition-colors ${styleClass}`}
                             >
-                              <span>{opt}</span>
+                              <span className="flex items-start gap-2.5">
+                                <span className="mt-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-current/25 font-mono text-[11px] font-semibold opacity-75">
+                                  {letter}
+                                </span>
+                                <span>{opt}</span>
+                              </span>
                               {rightOpt && (
-                                <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+                                <span className="inline-flex shrink-0 items-center gap-1 text-xs font-semibold text-emerald-700 dark:text-emerald-400">
                                   <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
                                   Correct
                                 </span>
                               )}
                               {wrongOpt && (
-                                <span className="inline-flex items-center gap-1 text-xs font-semibold text-red-700 dark:text-red-400">
+                                <span className="inline-flex shrink-0 items-center gap-1 text-xs font-semibold text-red-700 dark:text-red-400">
                                   <XCircle className="h-4 w-4" aria-hidden="true" />
                                   Incorrect
                                 </span>
@@ -2133,67 +2367,309 @@ export function StudyWorkspace({
                             </span>
                             {q.explanation}
                           </div>
-                          {q.source && (
-                            <div className="mt-2.5 flex items-center gap-1.5 border-t border-slate-100 pt-2 text-xs dark:border-slate-800/80">
-                              <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                                Source:
-                              </span>
-                              <button
-                                type="button"
-                                disabled={openingSourceKey === `q-${q.id}`}
-                                onClick={() => void handleOpenSource(q.source!, `q-${q.id}`)}
-                                className="inline-flex max-w-full items-center gap-1.5 font-mono text-[11px] font-medium text-blue-700 hover:underline dark:text-blue-400"
-                              >
-                                <FileText className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                                <span className="truncate">{formatSourceCitation(q.source)}</span>
-                                {openingSourceKey === `q-${q.id}` ? (
-                                  <Loader2 className="h-3 w-3 shrink-0 animate-spin" aria-hidden="true" />
-                                ) : (
-                                  <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
-                                )}
-                              </button>
-                            </div>
-                          )}
+                          {renderQuizSourceFooter(q)}
                         </div>
                       )}
                     </article>
                   );
                 }
 
-                // Free-response item
+                // 2. TRUE / FALSE
+                if (q.type === 'true-false') {
+                  const chosen = trueFalseChoices[q.id];
+                  const answered = chosen !== undefined;
+                  const expected = Boolean(q.correctBoolean);
+                  const isCorrect = answered && chosen === expected;
+
+                  return (
+                    <article
+                      key={q.id}
+                      data-quiz-id={q.id}
+                      data-quiz-card-type="true-false"
+                      onContextMenu={(e) => openQuizContextMenu(e, q, idx)}
+                      className={`rounded-xl border bg-white p-6 dark:bg-slate-900 ${
+                        q.starred
+                          ? 'border-amber-300 dark:border-amber-800/80'
+                          : 'border-slate-200 dark:border-slate-800'
+                      }`}
+                    >
+                      {renderQuizCardHeader(q, idx)}
+                      <h2 className="mt-1.5 text-base font-semibold text-slate-950 dark:text-white">
+                        {q.prompt}
+                      </h2>
+
+                      <div className="mt-4 grid grid-cols-2 gap-3">
+                        {([true, false] as const).map((val) => {
+                          const selected = chosen === val;
+                          const isRightBtn = answered && val === expected;
+                          const isWrongBtn = answered && selected && val !== expected;
+
+                          let styleClass =
+                            'border-slate-200 bg-slate-50/50 text-slate-800 hover:border-slate-300 dark:border-slate-800 dark:bg-slate-950/50 dark:text-slate-200 dark:hover:border-slate-700';
+                          if (isRightBtn) {
+                            styleClass =
+                              'border-emerald-500 bg-emerald-50/80 text-emerald-950 dark:border-emerald-600 dark:bg-emerald-950/40 dark:text-emerald-200';
+                          } else if (isWrongBtn) {
+                            styleClass =
+                              'border-red-500 bg-red-50/80 text-red-950 dark:border-red-600 dark:bg-red-950/40 dark:text-red-200';
+                          }
+
+                          return (
+                            <button
+                              key={String(val)}
+                              type="button"
+                              onClick={() =>
+                                setTrueFalseChoices((prev) => ({ ...prev, [q.id]: val }))
+                              }
+                              className={`flex items-center justify-between rounded-lg border px-4 py-3 text-sm font-semibold transition-colors ${styleClass}`}
+                            >
+                              <span>{val ? 'True' : 'False'}</span>
+                              {isRightBtn && (
+                                <CheckCircle2
+                                  className="h-4 w-4 text-emerald-700 dark:text-emerald-400"
+                                  aria-hidden="true"
+                                />
+                              )}
+                              {isWrongBtn && (
+                                <XCircle
+                                  className="h-4 w-4 text-red-700 dark:text-red-400"
+                                  aria-hidden="true"
+                                />
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      {answered && (
+                        <div className="mt-4 border-t border-slate-100 pt-3 text-sm text-slate-600 dark:border-slate-800 dark:text-slate-300">
+                          <div>
+                            <span className="font-semibold text-slate-900 dark:text-white">
+                              {isCorrect ? 'Correct: ' : 'Explanation: '}
+                            </span>
+                            {q.explanation}
+                          </div>
+                          {renderQuizSourceFooter(q)}
+                        </div>
+                      )}
+                    </article>
+                  );
+                }
+
+                // 3. MATCHING
+                if (q.type === 'matching' && q.matchingPairs && q.matchingPairs.length >= 2) {
+                  const pairs = q.matchingPairs;
+                  const choices = getShuffledMatchingChoices(q.id, pairs);
+                  const currentSelections = matchingSelections[q.id] ?? {};
+                  const checked = matchingChecked[q.id];
+                  const allSelected = pairs.every(
+                    (_, pairIdx) => Boolean((currentSelections[pairIdx] ?? '').trim())
+                  );
+
+                  return (
+                    <article
+                      key={q.id}
+                      data-quiz-id={q.id}
+                      data-quiz-card-type="matching"
+                      onContextMenu={(e) => openQuizContextMenu(e, q, idx)}
+                      className={`rounded-xl border bg-white p-6 dark:bg-slate-900 ${
+                        q.starred
+                          ? 'border-amber-300 dark:border-amber-800/80'
+                          : 'border-slate-200 dark:border-slate-800'
+                      }`}
+                    >
+                      {renderQuizCardHeader(q, idx)}
+                      <h2 className="mt-1.5 text-base font-semibold text-slate-950 dark:text-white">
+                        {q.prompt}
+                      </h2>
+
+                      <div className="mt-4 space-y-2.5">
+                        {pairs.map((pair, pairIdx) => {
+                          const chosenMatch = currentSelections[pairIdx] ?? '';
+                          const isPairRight =
+                            Boolean(checked) &&
+                            chosenMatch.trim().toLowerCase() === pair.match.trim().toLowerCase();
+                          const isPairWrong = Boolean(checked) && !isPairRight;
+
+                          return (
+                            <div
+                              key={pairIdx}
+                              className={`grid grid-cols-1 items-center gap-2 rounded-lg border p-3 sm:grid-cols-2 ${
+                                isPairRight
+                                  ? 'border-emerald-400 bg-emerald-50/50 dark:border-emerald-700 dark:bg-emerald-950/30'
+                                  : isPairWrong
+                                    ? 'border-red-400 bg-red-50/50 dark:border-red-700 dark:bg-red-950/30'
+                                    : 'border-slate-200 bg-slate-50/40 dark:border-slate-800 dark:bg-slate-950/40'
+                              }`}
+                            >
+                              <div className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                                {pair.prompt}
+                              </div>
+                              <div>
+                                <label
+                                  htmlFor={`match-${q.id}-${pairIdx}`}
+                                  className="sr-only"
+                                >
+                                  Match for {pair.prompt}
+                                </label>
+                                <select
+                                  id={`match-${q.id}-${pairIdx}`}
+                                  value={chosenMatch}
+                                  onChange={(e) => {
+                                    const nextVal = e.target.value;
+                                    setMatchingSelections((prev) => ({
+                                      ...prev,
+                                      [q.id]: {
+                                        ...(prev[q.id] ?? {}),
+                                        [pairIdx]: nextVal,
+                                      },
+                                    }));
+                                  }}
+                                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                                >
+                                  <option value="">Select a match…</option>
+                                  {choices.map((c, cIdx) => (
+                                    <option key={cIdx} value={c}>
+                                      {c}
+                                    </option>
+                                  ))}
+                                </select>
+                                {isPairWrong && (
+                                  <div className="mt-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                                    Correct match: {pair.match}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      <div className="mt-3 flex items-center justify-between gap-3">
+                        <span className="text-xs text-slate-500 dark:text-slate-400">
+                          Match all {pairs.length} pairs, then check your answers.
+                        </span>
+                        <button
+                          type="button"
+                          disabled={!allSelected}
+                          onClick={() => {
+                            const score = scoreMatchingQuestion(pairs, currentSelections);
+                            setMatchingChecked((prev) => ({ ...prev, [q.id]: score }));
+                          }}
+                          className="rounded-lg bg-blue-700 px-4 py-2 text-xs font-medium text-white hover:bg-blue-800 disabled:opacity-50 dark:bg-blue-600 dark:hover:bg-blue-500"
+                        >
+                          Check Matches
+                        </button>
+                      </div>
+
+                      {checked && (
+                        <div className="mt-4 border-t border-slate-100 pt-3 text-sm text-slate-600 dark:border-slate-800 dark:text-slate-300">
+                          <div className="font-semibold text-slate-900 dark:text-white">
+                            Matched {checked.correctCount} / {checked.totalCount} (
+                            <span className="font-mono tabular-nums">{checked.scorePct}%</span>)
+                          </div>
+                          <p className="mt-1">{q.explanation}</p>
+                          {renderQuizSourceFooter(q)}
+                        </div>
+                      )}
+                    </article>
+                  );
+                }
+
+                // 4. FILL IN THE BLANK
+                if (q.type === 'fill-blank') {
+                  const userVal = fillBlankInputs[q.id] ?? '';
+                  const checked = fillBlankChecked[q.id];
+                  const accepted = q.acceptedAnswers ?? [];
+
+                  return (
+                    <article
+                      key={q.id}
+                      data-quiz-id={q.id}
+                      data-quiz-card-type="fill-blank"
+                      onContextMenu={(e) => openQuizContextMenu(e, q, idx)}
+                      className={`rounded-xl border bg-white p-6 dark:bg-slate-900 ${
+                        q.starred
+                          ? 'border-amber-300 dark:border-amber-800/80'
+                          : 'border-slate-200 dark:border-slate-800'
+                      }`}
+                    >
+                      {renderQuizCardHeader(q, idx)}
+                      <h2 className="mt-1.5 text-base font-semibold text-slate-950 dark:text-white">
+                        {q.prompt}
+                      </h2>
+
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          if (!userVal.trim()) return;
+                          const result = scoreFillBlankQuestion(userVal, accepted);
+                          setFillBlankChecked((prev) => ({ ...prev, [q.id]: result }));
+                        }}
+                        className="mt-4 flex flex-col gap-2 sm:flex-row"
+                      >
+                        <label htmlFor={`blank-${q.id}`} className="sr-only">
+                          Fill in the blank for question {idx + 1}
+                        </label>
+                        <input
+                          id={`blank-${q.id}`}
+                          type="text"
+                          value={userVal}
+                          onChange={(e) =>
+                            setFillBlankInputs((prev) => ({ ...prev, [q.id]: e.target.value }))
+                          }
+                          placeholder="Type the missing term..."
+                          className="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                        />
+                        <button
+                          type="submit"
+                          disabled={!userVal.trim()}
+                          className="rounded-lg bg-blue-700 px-4 py-2 text-xs font-medium text-white hover:bg-blue-800 disabled:opacity-50 dark:bg-blue-600 dark:hover:bg-blue-500"
+                        >
+                          Check Answer
+                        </button>
+                      </form>
+
+                      {checked && (
+                        <div className="mt-4 border-t border-slate-100 pt-3 text-sm text-slate-600 dark:border-slate-800 dark:text-slate-300">
+                          <div className="flex items-center gap-1.5 font-semibold">
+                            {checked.isCorrect ? (
+                              <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400">
+                                <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                                Correct!
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 text-red-700 dark:text-red-400">
+                                <XCircle className="h-4 w-4" aria-hidden="true" />
+                                Expected: {accepted.join(' / ')}
+                              </span>
+                            )}
+                          </div>
+                          <p className="mt-1">{q.explanation}</p>
+                          {renderQuizSourceFooter(q)}
+                        </div>
+                      )}
+                    </article>
+                  );
+                }
+
+                // 5. SHORT ANSWER & LONG ANSWER (plus legacy free-response)
+                const isShort = q.type === 'short-answer';
                 const grade = freeGrades[q.id];
                 const isGrading = gradingQuestionId === q.id;
                 return (
                   <article
                     key={q.id}
+                    data-quiz-id={q.id}
+                    data-quiz-card-type={isShort ? 'short-answer' : 'long-answer'}
                     onContextMenu={(e) => openQuizContextMenu(e, q, idx)}
-                    className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900"
+                    className={`rounded-xl border bg-white p-6 dark:bg-slate-900 ${
+                      q.starred
+                        ? 'border-amber-300 dark:border-amber-800/80'
+                        : 'border-slate-200 dark:border-slate-800'
+                    }`}
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                        Question {idx + 1} of {activeDeck.quiz.length} · Free-Response Rubric
-                      </div>
-                      <div className="flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => setQuizEditor({ open: true, question: q })}
-                          aria-label={`Edit question ${idx + 1}`}
-                          title="Edit question"
-                          className="inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-400 hover:bg-slate-100 hover:text-slate-800 dark:hover:bg-slate-800 dark:hover:text-slate-200"
-                        >
-                          <Pencil className="h-3.5 w-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteQuizQuestion(q.id)}
-                          aria-label={`Delete question ${idx + 1}`}
-                          title="Delete question"
-                          className="inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/50 dark:hover:text-red-400"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
-                    </div>
+                    {renderQuizCardHeader(q, idx)}
                     <h2 className="mt-1.5 text-base font-semibold text-slate-950 dark:text-white">
                       {q.prompt}
                     </h2>
@@ -2203,12 +2679,16 @@ export function StudyWorkspace({
                     </label>
                     <textarea
                       id={`free-${q.id}`}
-                      rows={3}
+                      rows={isShort ? 2 : 4}
                       value={freeResponses[q.id] ?? ''}
                       onChange={(e) =>
                         setFreeResponses((prev) => ({ ...prev, [q.id]: e.target.value }))
                       }
-                      placeholder="Write your concise explanation..."
+                      placeholder={
+                        isShort
+                          ? 'Write a concise 1–2 sentence answer...'
+                          : 'Write a thorough explanation covering key mechanisms and reasoning...'
+                      }
                       className="mt-4 w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                     />
 
@@ -2245,27 +2725,7 @@ export function StudyWorkspace({
                             Review terms: {grade.missingPoints.join(' · ')}
                           </p>
                         )}
-                        {q.source && (
-                          <div className="mt-2.5 flex items-center gap-1.5 border-t border-slate-100 pt-2 text-xs dark:border-slate-800/80">
-                            <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                              Source:
-                            </span>
-                            <button
-                              type="button"
-                              disabled={openingSourceKey === `q-${q.id}`}
-                              onClick={() => void handleOpenSource(q.source!, `q-${q.id}`)}
-                              className="inline-flex max-w-full items-center gap-1.5 font-mono text-[11px] font-medium text-blue-700 hover:underline dark:text-blue-400"
-                            >
-                              <FileText className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                              <span className="truncate">{formatSourceCitation(q.source)}</span>
-                              {openingSourceKey === `q-${q.id}` ? (
-                                <Loader2 className="h-3 w-3 shrink-0 animate-spin" aria-hidden="true" />
-                              ) : (
-                                <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
-                              )}
-                            </button>
-                          </div>
-                        )}
+                        {renderQuizSourceFooter(q)}
                       </div>
                     )}
                   </article>
@@ -2493,6 +2953,16 @@ export function StudyWorkspace({
             setCardIndex((prev) => Math.max(0, Math.min(prev, activeDeck.flashcards.length - 2)));
           }
         }}
+      />
+
+      <RegenerateQuizModal
+        isOpen={regenerateQuizOpen}
+        deck={activeDeck}
+        settings={settings}
+        ollamaState={ollamaState}
+        onUpdateOllamaState={onUpdateOllamaState}
+        onClose={() => setRegenerateQuizOpen(false)}
+        onQuizRegenerated={handleQuizRegenerated}
       />
 
       <ContextMenu

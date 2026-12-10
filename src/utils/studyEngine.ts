@@ -9,6 +9,10 @@ import {
   resolveItemCitation,
   type RawSourceCitationInput,
 } from './sourceCitations.ts';
+import {
+  normalizeQuizQuestion,
+  type RawQuizQuestionInput,
+} from './quizTypes.ts';
 
 export const DEFAULT_SOFT_FLASHCARD_LIMIT = 100;
 export const MAX_FLASHCARDS = DEFAULT_SOFT_FLASHCARD_LIMIT;
@@ -48,16 +52,7 @@ export interface RawGeneratedDeckPayload {
     conceptId?: string;
     source?: RawSourceCitationInput;
   }>;
-  quiz?: Array<{
-    type?: 'mcq' | 'free-response';
-    prompt: string;
-    options?: string[];
-    correctIndex?: number;
-    rubric?: string;
-    explanation: string;
-    conceptId?: string;
-    source?: RawSourceCitationInput;
-  }>;
+  quiz?: RawQuizQuestionInput[];
   concepts?: Array<{ id?: string; label: string; summary: string; tier?: number }>;
   edges?: Array<{ from: string; to: string; relation: string }>;
 }
@@ -171,7 +166,7 @@ export function mergeGeneratedPayloads(
       }
     }
     for (const q of part.quiz ?? []) {
-      const key = q.prompt.trim().toLowerCase();
+      const key = (q.prompt ?? '').trim().toLowerCase();
       if (key && !seenQuizPrompts.has(key)) {
         seenQuizPrompts.add(key);
         quiz.push(q);
@@ -412,7 +407,8 @@ export function normalizeGeneratedDeck(
   raw: RawGeneratedDeckPayload,
   title: string,
   generatedBy: string,
-  sourceFiles: DeckSourceFileRef[] = []
+  sourceFiles: DeckSourceFileRef[] = [],
+  preferredMcqOptionCount?: number
 ): StudyDeck {
   const deckId = `deck-${Date.now()}`;
   const rawConcepts = raw.concepts && raw.concepts.length > 0
@@ -449,20 +445,16 @@ export function normalizeGeneratedDeck(
     source: resolveItemCitation(fc.source, sourceFiles),
   }));
 
-  const quiz: QuizQuestion[] = (raw.quiz ?? []).map((q, idx) => {
-    const isMcq = q.type !== 'free-response' && Array.isArray(q.options) && q.options.length >= 2;
-    return {
-      id: `${deckId}-q-${idx + 1}`,
-      type: isMcq ? 'mcq' : 'free-response',
-      prompt: q.prompt,
-      options: isMcq ? q.options : undefined,
-      correctIndex: isMcq ? Math.min(Math.max(0, q.correctIndex ?? 0), (q.options?.length ?? 1) - 1) : undefined,
-      rubric: !isMcq ? q.rubric || q.explanation : undefined,
-      explanation: q.explanation,
-      conceptId: q.conceptId && conceptIdSet.has(q.conceptId) ? q.conceptId : fallbackConceptId,
-      source: resolveItemCitation(q.source, sourceFiles),
-    };
-  });
+  const quiz: QuizQuestion[] = (raw.quiz ?? []).map((q, idx) =>
+    normalizeQuizQuestion(
+      q,
+      `${deckId}-q-${idx + 1}`,
+      fallbackConceptId,
+      conceptIdSet,
+      sourceFiles,
+      preferredMcqOptionCount
+    )
+  );
 
   const edges = (raw.edges ?? []).filter((e) => conceptIdSet.has(e.from) && conceptIdSet.has(e.to));
 
@@ -521,7 +513,8 @@ export function appendGeneratedContentToDeck(
   existingDeck: StudyDeck,
   raw: RawGeneratedDeckPayload,
   generatedBy: string,
-  newSourceFiles: DeckSourceFileRef[] = []
+  newSourceFiles: DeckSourceFileRef[] = [],
+  preferredMcqOptionCount?: number
 ): {
   updatedDeck: StudyDeck;
   addedCards: number;
@@ -627,23 +620,19 @@ export function appendGeneratedContentToDeck(
   );
   const appendedQuiz: QuizQuestion[] = [];
   for (const [idx, q] of (raw.quiz ?? []).entries()) {
-    const key = q.prompt.trim().toLowerCase();
+    const key = (q.prompt ?? '').trim().toLowerCase();
     if (!key || seenQuizPrompts.has(key)) continue;
     seenQuizPrompts.add(key);
-    const isMcq = q.type !== 'free-response' && Array.isArray(q.options) && q.options.length >= 2;
-    appendedQuiz.push({
-      id: `${existingDeck.id}-q-exp-${stamp}-${idx + 1}`,
-      type: isMcq ? 'mcq' : 'free-response',
-      prompt: q.prompt.trim(),
-      options: isMcq ? q.options : undefined,
-      correctIndex: isMcq
-        ? Math.min(Math.max(0, q.correctIndex ?? 0), (q.options?.length ?? 1) - 1)
-        : undefined,
-      rubric: !isMcq ? q.rubric || q.explanation : undefined,
-      explanation: q.explanation,
-      conceptId: resolveConceptId(q.conceptId),
-      source: resolveItemCitation(q.source, mergedSourceFiles),
-    });
+    appendedQuiz.push(
+      normalizeQuizQuestion(
+        { ...q, conceptId: resolveConceptId(q.conceptId) },
+        `${existingDeck.id}-q-exp-${stamp}-${idx + 1}`,
+        fallbackConceptId,
+        existingConceptIds,
+        mergedSourceFiles,
+        preferredMcqOptionCount
+      )
+    );
   }
 
   const nextSummary =

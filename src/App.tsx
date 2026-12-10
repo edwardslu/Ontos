@@ -325,8 +325,10 @@ export default function App() {
           decks={decks}
           activeDeckId={activeDeckId}
           settings={settings}
+          ollamaState={ollamaState}
           darkMode={darkMode}
           onToggleDarkMode={() => setDarkMode((prev) => !prev)}
+          onUpdateOllamaState={(patch) => setOllamaState((prev) => ({ ...prev, ...patch }))}
           onSelectDeck={setActiveDeckId}
           onUpdateDeck={handleUpdateDeck}
           onDeleteDeck={handleDeleteDeck}

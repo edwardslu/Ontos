@@ -1,6 +1,7 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import type {
   MigrationPlanResponse,
+  QuizGenerationConfig,
   TrackedDependencyResult,
 } from '../types/quizzedlet.ts';
 import {
@@ -8,6 +9,7 @@ import {
   type ExistingDeckCoverage,
   type RawGeneratedDeckPayload,
 } from './studyEngine.ts';
+import { buildQuizTypePromptInstructions } from './quizTypes.ts';
 
 export interface DirectDeckBatchParams {
   apiKey: string;
@@ -21,6 +23,7 @@ export interface DirectDeckBatchParams {
   totalBatches: number;
   avoidPrompts: string[];
   existingCoverage?: ExistingDeckCoverage;
+  quizConfig?: Partial<QuizGenerationConfig>;
 }
 
 /**
@@ -69,6 +72,11 @@ export async function generateDeckBatchDirect(
       ? `\nThis is batch ${params.batchIndex + 1} of ${params.totalBatches}. Cover distinct topics and deeper details from different sections of the source material.`
       : '';
 
+  const quizTypeInstruction = buildQuizTypePromptInstructions(
+    safeQuizCount,
+    params.quizConfig
+  );
+
   const response = await ai.models.generateContent({
     model: modelName,
     contents: `Generate a rigorous, accurate study deck titled "${params.title.trim()}" from the source notes below.${batchContext}${expansionClause}
@@ -76,14 +84,14 @@ Produce:
 - A 1-2 sentence subject label and sourceSummary
 ${conceptDirective}
 - Exactly ${safeCardCount} high-yield flashcards (front + back + conceptId + source)
-- Exactly ${safeQuizCount} quiz items mixing "mcq" (4 distinct options + correctIndex 0-3 + explanation + source) and "free-response" (rubric + explanation + source)
+- Exactly ${safeQuizCount} quiz items. ${quizTypeInstruction}
 Whenever "=== Source File: <fileName> [fileId: <id>] ===" headers or "--- Page N ---" / "--- Slide N ---" markers appear, populate each item's "source" with the exact fileId, fileName, integer pageOrSlideNumber, and concise sectionLabel.${avoidClause}
 
 Source Notes:
 ${params.notes.slice(0, MAX_SOURCE_CHARS)}`,
     config: {
       systemInstruction:
-        'You are Quizzedlet, an academic study synthesizer. Output clean, accurate, well-structured JSON adhering strictly to the schema. Ensure every conceptId references one of your generated concepts (or "c1" if concepts are omitted in continuation batches), avoid repeating already-covered topics/questions, and include accurate source fileId, fileName, and page/slide numbers whenever source headers are present.',
+        'You are Quizzedlet, an academic study synthesizer. Output clean, accurate, well-structured JSON adhering strictly to the schema. Ensure every conceptId references one of your generated concepts (or "c1" if concepts are omitted in continuation batches), strictly honor the requested quiz types and MCQ option counts, avoid repeating already-covered topics/questions, and include accurate source fileId, fileName, and page/slide numbers whenever source headers are present.',
       thinkingConfig: {
         thinkingLevel:
           params.workload === 'reasoning' ? ThinkingLevel.HIGH : ThinkingLevel.LOW,
@@ -149,6 +157,19 @@ ${params.notes.slice(0, MAX_SOURCE_CHARS)}`,
                 prompt: { type: Type.STRING },
                 options: { type: Type.ARRAY, items: { type: Type.STRING } },
                 correctIndex: { type: Type.INTEGER },
+                correctBoolean: { type: Type.BOOLEAN },
+                matchingPairs: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      prompt: { type: Type.STRING },
+                      match: { type: Type.STRING },
+                    },
+                    required: ['prompt', 'match'],
+                  },
+                },
+                acceptedAnswers: { type: Type.ARRAY, items: { type: Type.STRING } },
                 rubric: { type: Type.STRING },
                 explanation: { type: Type.STRING },
                 conceptId: { type: Type.STRING },

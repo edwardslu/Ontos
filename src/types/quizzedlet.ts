@@ -38,16 +38,40 @@ export interface Flashcard {
   source?: SourceCitation;
 }
 
+export type SelectableQuizType =
+  | 'mcq'
+  | 'true-false'
+  | 'short-answer'
+  | 'long-answer'
+  | 'matching'
+  | 'fill-blank';
+
+export type QuizQuestionType = SelectableQuizType | 'free-response';
+
+export interface QuizMatchingPair {
+  prompt: string;
+  match: string;
+}
+
+export interface QuizGenerationConfig {
+  types: SelectableQuizType[];
+  mcqOptionCount: number;
+}
+
 export interface QuizQuestion {
   id: string;
-  type: 'mcq' | 'free-response';
+  type: QuizQuestionType;
   prompt: string;
   options?: string[];
   correctIndex?: number;
+  correctBoolean?: boolean;
+  matchingPairs?: QuizMatchingPair[];
+  acceptedAnswers?: string[];
   rubric?: string;
   explanation: string;
   conceptId: string;
   source?: SourceCitation;
+  starred?: boolean;
 }
 
 export interface ConceptNode {

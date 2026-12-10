@@ -5,9 +5,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { classifyUpdateSeverity, isAllowedUpstreamUrl } from './src/utils/semverCompare.ts';
+import { buildQuizTypePromptInstructions } from './src/utils/quizTypes.ts';
 import type {
   BuildArtifactFile,
   MigrationPlanResponse,
+  QuizGenerationConfig,
   TrackedDependencyResult,
   UpdateScanReport,
 } from './src/types/quizzedlet.ts';
@@ -484,6 +486,7 @@ async function startServer() {
         totalBatches = 1,
         avoidPrompts = [],
         existingCoverage,
+        quizConfig,
       } = req.body as {
         title?: string;
         notes?: string;
@@ -502,6 +505,7 @@ async function startServer() {
           existingCardCount?: number;
           existingQuizCount?: number;
         };
+        quizConfig?: Partial<QuizGenerationConfig>;
       };
 
       if (!title || typeof title !== 'string' || !title.trim()) {
@@ -565,17 +569,21 @@ async function startServer() {
           : 'Also generate 4-6 prerequisite concept graph nodes with directed edges.'
         : 'Return empty arrays for concepts and edges (already generated in batch 1), and assign conceptId as "c1".';
 
+      const quizTypeInstruction = buildQuizTypePromptInstructions(safeQuiz, quizConfig);
+
       const response = await ai.models.generateContent({
         model: 'gemini-4-hydrogen',
         contents: `Create study material for "${title.trim()}". ${batchInstruction}${expansionInstruction}
-Generate exactly ${safeCards} concise, high-retention flashcards and exactly ${safeQuiz} quiz questions (mostly 4-option multiple-choice plus 1-2 free-response questions with grading rubrics when quiz count >= 3). ${conceptInstruction}
+Generate exactly ${safeCards} concise, high-retention flashcards and exactly ${safeQuiz} quiz questions.
+Quiz Requirements: ${quizTypeInstruction}
+${conceptInstruction}
 Whenever the source material includes "=== Source File: <fileName> [fileId: <id>] ===" headers or "--- Page N ---" / "--- Slide N ---" markers, populate each flashcard and quiz item's "source" object with the exact fileId, fileName, integer pageOrSlideNumber (when present), and concise sectionLabel.${avoidInstruction}
 
 Source Material:
 ${notes.trim()}`,
         config: {
           systemInstruction:
-            'You are Quizzedlet, an academic study-deck synthesizer. Return strictly structured JSON matching the schema. Ground every card, quiz question, and concept solely in the provided notes, avoid any redundancy with already-covered topics/questions, and cite exact source fileId, fileName, and page/slide number whenever source headers appear.',
+            'You are Quizzedlet, an academic study-deck synthesizer. Return strictly structured JSON matching the schema. Ground every card, quiz question, and concept solely in the provided notes, strictly follow the requested quiz question types and MCQ option counts, avoid any redundancy with already-covered topics/questions, and cite exact source fileId, fileName, and page/slide number whenever source headers appear.',
           thinkingConfig: { thinkingLevel },
           responseMimeType: 'application/json',
           responseSchema: {
@@ -638,6 +646,19 @@ ${notes.trim()}`,
                     prompt: { type: Type.STRING },
                     options: { type: Type.ARRAY, items: { type: Type.STRING } },
                     correctIndex: { type: Type.INTEGER },
+                    correctBoolean: { type: Type.BOOLEAN },
+                    matchingPairs: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          prompt: { type: Type.STRING },
+                          match: { type: Type.STRING },
+                        },
+                        required: ['prompt', 'match'],
+                      },
+                    },
+                    acceptedAnswers: { type: Type.ARRAY, items: { type: Type.STRING } },
                     rubric: { type: Type.STRING },
                     explanation: { type: Type.STRING },
                     conceptId: { type: Type.STRING },
