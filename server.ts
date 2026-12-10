@@ -483,6 +483,7 @@ async function startServer() {
         batchIndex = 0,
         totalBatches = 1,
         avoidPrompts = [],
+        existingCoverage,
       } = req.body as {
         title?: string;
         notes?: string;
@@ -493,6 +494,14 @@ async function startServer() {
         batchIndex?: number;
         totalBatches?: number;
         avoidPrompts?: string[];
+        existingCoverage?: {
+          coveredTopics?: string[];
+          existingFlashcardPrompts?: string[];
+          existingQuizPrompts?: string[];
+          existingSourceFiles?: string[];
+          existingCardCount?: number;
+          existingQuizCount?: number;
+        };
       };
 
       if (!title || typeof title !== 'string' || !title.trim()) {
@@ -516,7 +525,7 @@ async function startServer() {
       }
 
       const safeAvoid = Array.isArray(avoidPrompts)
-        ? avoidPrompts.filter((p): p is string => typeof p === 'string').slice(-40)
+        ? avoidPrompts.filter((p): p is string => typeof p === 'string').slice(-120)
         : [];
 
       const ai = createGeminiClient();
@@ -526,18 +535,39 @@ async function startServer() {
         totalBatches > 1
           ? `This is batch ${Number(batchIndex) + 1} of ${Number(totalBatches)}. Cover distinct sections and details from the source material that have NOT been covered yet.`
           : '';
+
+      const coverageBlocks: string[] = [];
+      if (existingCoverage) {
+        const topics = Array.isArray(existingCoverage.coveredTopics)
+          ? existingCoverage.coveredTopics.filter((t): t is string => typeof t === 'string').slice(0, 30)
+          : [];
+        const priorFiles = Array.isArray(existingCoverage.existingSourceFiles)
+          ? existingCoverage.existingSourceFiles.filter((f): f is string => typeof f === 'string').slice(0, 20)
+          : [];
+        coverageBlocks.push(
+          `\nEXPANSION MODE — NON-REDUNDANT BREADTH & DEPTH ANALYSIS:`,
+          `You are expanding an existing deck that already contains ${existingCoverage.existingCardCount ?? 0} flashcards and ${existingCoverage.existingQuizCount ?? 0} quiz questions.`,
+          priorFiles.length > 0 ? `Already ingested source files: ${priorFiles.join(', ')}.` : '',
+          topics.length > 0 ? `Already covered topics/concepts:\n- ${topics.join('\n- ')}` : '',
+          `Carefully analyze what is ALREADY covered above versus the newly provided material below. Generate ONLY fresh, non-redundant questions that expand both BREADTH (new topics, definitions, mechanisms not yet covered) and DEPTH (edge cases, trade-offs, multi-step reasoning, and synthesis linking new material with prior concepts). Do NOT repeat or trivially reword existing questions.`
+        );
+      }
+      const expansionInstruction = coverageBlocks.filter(Boolean).join('\n');
+
       const avoidInstruction =
         safeAvoid.length > 0
-          ? `\nDo NOT repeat or closely paraphrase any of these already-generated prompts:\n- ${safeAvoid.join('\n- ')}`
+          ? `\nDo NOT repeat or closely paraphrase any of these already-existing or already-generated prompts:\n- ${safeAvoid.join('\n- ')}`
           : '';
 
       const conceptInstruction = includeConcepts
-        ? 'Also generate 4-6 prerequisite concept graph nodes with directed edges.'
+        ? existingCoverage
+          ? 'Also generate 2-5 NEW prerequisite concept nodes (and directed edges) for newly introduced topics not already in the existing concept list.'
+          : 'Also generate 4-6 prerequisite concept graph nodes with directed edges.'
         : 'Return empty arrays for concepts and edges (already generated in batch 1), and assign conceptId as "c1".';
 
       const response = await ai.models.generateContent({
         model: 'gemini-4-hydrogen',
-        contents: `Create study material for "${title.trim()}". ${batchInstruction}
+        contents: `Create study material for "${title.trim()}". ${batchInstruction}${expansionInstruction}
 Generate exactly ${safeCards} concise, high-retention flashcards and exactly ${safeQuiz} quiz questions (mostly 4-option multiple-choice plus 1-2 free-response questions with grading rubrics when quiz count >= 3). ${conceptInstruction}
 Whenever the source material includes "=== Source File: <fileName> [fileId: <id>] ===" headers or "--- Page N ---" / "--- Slide N ---" markers, populate each flashcard and quiz item's "source" object with the exact fileId, fileName, integer pageOrSlideNumber (when present), and concise sectionLabel.${avoidInstruction}
 
@@ -545,7 +575,7 @@ Source Material:
 ${notes.trim()}`,
         config: {
           systemInstruction:
-            'You are Quizzedlet, an academic study-deck synthesizer. Return strictly structured JSON matching the schema. Ground every card, quiz question, and concept solely in the provided notes, and cite exact source fileId, fileName, and page/slide number whenever source headers appear.',
+            'You are Quizzedlet, an academic study-deck synthesizer. Return strictly structured JSON matching the schema. Ground every card, quiz question, and concept solely in the provided notes, avoid any redundancy with already-covered topics/questions, and cite exact source fileId, fileName, and page/slide number whenever source headers appear.',
           thinkingConfig: { thinkingLevel },
           responseMimeType: 'application/json',
           responseSchema: {

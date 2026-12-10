@@ -55,6 +55,8 @@ import {
 import { saveSourceFileRecord } from '../utils/sourceStorage.ts';
 import { resolveInlineMimeType } from '../utils/sourceCitations.ts';
 import {
+  appendGeneratedContentToDeck,
+  buildExistingCoverageContext,
   MAX_FLASHCARDS,
   MAX_QUIZ_QUESTIONS,
   MAX_SOURCE_CHARS,
@@ -63,6 +65,7 @@ import {
   planGenerationBatches,
   repairAndParseJson,
   validateDeckGenerationInput,
+  type ExistingDeckCoverage,
   type RawGeneratedDeckPayload,
 } from '../utils/studyEngine.ts';
 import {
@@ -143,6 +146,7 @@ interface NewDeckModalProps {
   decks: StudyDeck[];
   initialFolderId?: string | null;
   initialParentDeckId?: string | null;
+  appendToDeck?: StudyDeck | null;
   onCreateFolder: (name: string) => StudyFolder;
   onUpdateSettings: (patch: Partial<BackendSettings>) => void;
   onUpdateOllamaState: (patch: Partial<OllamaRuntimeState>) => void;
@@ -153,6 +157,10 @@ interface NewDeckModalProps {
   onDecksCreated: (
     decks: StudyDeck[],
     options?: { autoSelect?: boolean; selectDeckId?: string }
+  ) => void;
+  onDeckExpanded?: (
+    updatedDeck: StudyDeck,
+    options?: { autoSelect?: boolean }
   ) => void;
 }
 
@@ -181,6 +189,7 @@ export function NewDeckModal({
   decks,
   initialFolderId = null,
   initialParentDeckId = null,
+  appendToDeck = null,
   onCreateFolder,
   onUpdateSettings,
   onUpdateOllamaState,
@@ -189,6 +198,7 @@ export function NewDeckModal({
   onOpenCreatedDeck,
   onClose,
   onDecksCreated,
+  onDeckExpanded,
 }: NewDeckModalProps) {
   const isTauriApp = isTauriRuntime();
   const [title, setTitle] = useState('');
@@ -212,6 +222,7 @@ export function NewDeckModal({
   const [workload, setWorkload] = useState<'workhorse' | 'reasoning'>(settings.workload);
   const [cardCount, setCardCount] = useState(15);
   const [quizCount, setQuizCount] = useState(20);
+  const [allowExtendedFlashcards, setAllowExtendedFlashcards] = useState(false);
 
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -250,26 +261,41 @@ export function NewDeckModal({
     el.setAttribute('directory', '');
   }, [isOpen, minimized]);
 
-  // Sync folder, parent deck, and active provider only when freshly opening the modal
+  // Sync folder, parent deck, append target, and active provider only when freshly opening the modal
   useEffect(() => {
     const justOpened = isOpen && !wasOpenRef.current;
     wasOpenRef.current = isOpen;
     if (!justOpened) return;
 
-    const parentDeck = initialParentDeckId
-      ? decks.find((d) => d.id === initialParentDeckId) ?? null
-      : null;
-    setSelectedParentDeckId(parentDeck ? parentDeck.id : null);
-    setSelectedFolderId(
-      parentDeck ? parentDeck.folderId ?? initialFolderId ?? null : initialFolderId ?? null
-    );
+    if (appendToDeck) {
+      setTitle(appendToDeck.title);
+      setSelectedFolderId(appendToDeck.folderId ?? null);
+      setSelectedParentDeckId(appendToDeck.parentDeckId ?? null);
+    } else {
+      const parentDeck = initialParentDeckId
+        ? decks.find((d) => d.id === initialParentDeckId) ?? null
+        : null;
+      setSelectedParentDeckId(parentDeck ? parentDeck.id : null);
+      setSelectedFolderId(
+        parentDeck ? parentDeck.folderId ?? initialFolderId ?? null : initialFolderId ?? null
+      );
+      setTitle('');
+    }
     setCreatingFolder(false);
     setNewFolderName('');
     setProvider(settings.provider);
     setWorkload(settings.workload);
     setErrorMessage(null);
     setCompletedWhileMinimized(null);
-  }, [isOpen, initialFolderId, initialParentDeckId, settings.provider, settings.workload, decks]);
+  }, [
+    isOpen,
+    appendToDeck,
+    initialFolderId,
+    initialParentDeckId,
+    settings.provider,
+    settings.workload,
+    decks,
+  ]);
 
   // Auto-detect installed local Ollama models ONLY in Tauri desktop/mobile mode
   useEffect(() => {
@@ -658,19 +684,24 @@ export function NewDeckModal({
     batchStep: ReturnType<typeof planGenerationBatches>[number],
     sourceText: string,
     avoidPrompts: string[],
-    signal: AbortSignal
+    signal: AbortSignal,
+    existingCoverage?: ExistingDeckCoverage
   ): Promise<RawGeneratedDeckPayload> => {
     const avoidClause =
       avoidPrompts.length > 0
-        ? `\nAvoid repeating any of these earlier prompts:\n- ${avoidPrompts.slice(-30).join('\n- ')}`
+        ? `\nAvoid repeating or paraphrasing any of these already-covered prompts:\n- ${avoidPrompts.slice(-50).join('\n- ')}`
         : '';
+
+    const coverageClause = existingCoverage
+      ? `\nEXPANSION MODE: Existing deck already has ${existingCoverage.existingCardCount} cards & ${existingCoverage.existingQuizCount} quiz items covering: ${existingCoverage.coveredTopics.slice(0, 15).join('; ')}. Generate ONLY fresh, non-redundant questions adding new breadth and deeper insights from the new files.`
+      : '';
 
     const conceptClause = batchStep.includeConcepts
       ? 'concepts (array of 3-5 {id, label, summary, tier}), edges (array of {from, to, relation}),'
       : 'concepts ([]), edges ([]),';
 
     const prompt = `Return ONLY valid flat JSON with keys: subject (string), sourceSummary (string), ${conceptClause} flashcards (array of ${batchStep.cardCount} {front, back, conceptId, source: {fileId, fileName, pageOrSlideNumber, sectionLabel}}), quiz (array of ${batchStep.quizCount} {type, prompt, options, correctIndex, rubric, explanation, conceptId, source: {fileId, fileName, pageOrSlideNumber, sectionLabel}}).
-Batch ${batchStep.batchIndex + 1} of ${batchStep.totalBatches} for "${deckTitle}". Use 4 options for mcq items. Whenever "=== Source File: <fileName> [fileId: <id>] ===" or "--- Page N ---" / "--- Slide N ---" markers appear, cite the exact fileId, fileName, and integer pageOrSlideNumber in source.${avoidClause}
+Batch ${batchStep.batchIndex + 1} of ${batchStep.totalBatches} for "${deckTitle}". Use 4 options for mcq items. Whenever "=== Source File: <fileName> [fileId: <id>] ===" or "--- Page N ---" / "--- Slide N ---" markers appear, cite the exact fileId, fileName, and integer pageOrSlideNumber in source.${coverageClause}${avoidClause}
 
 Source Material:
 ${sourceText.slice(0, 60000)}`;
@@ -748,7 +779,8 @@ ${sourceText.slice(0, 60000)}`;
     batchStep: ReturnType<typeof planGenerationBatches>[number],
     sourceText: string,
     avoidPrompts: string[],
-    signal: AbortSignal
+    signal: AbortSignal,
+    existingCoverage?: ExistingDeckCoverage
   ): Promise<{ payload: RawGeneratedDeckPayload; modelUsed: string }> => {
     if (isTauriRuntime()) {
       const apiKey = await resolveDesktopGeminiApiKey();
@@ -767,7 +799,8 @@ ${sourceText.slice(0, 60000)}`;
         includeConcepts: batchStep.includeConcepts,
         batchIndex: batchStep.batchIndex,
         totalBatches: batchStep.totalBatches,
-        avoidPrompts: avoidPrompts.slice(-40),
+        avoidPrompts: avoidPrompts.slice(-120),
+        existingCoverage,
       });
       return {
         payload: res.deck,
@@ -788,7 +821,8 @@ ${sourceText.slice(0, 60000)}`;
         includeConcepts: batchStep.includeConcepts,
         batchIndex: batchStep.batchIndex,
         totalBatches: batchStep.totalBatches,
-        avoidPrompts: avoidPrompts.slice(-40),
+        avoidPrompts: avoidPrompts.slice(-120),
+        existingCoverage,
       }),
     });
 
@@ -810,11 +844,13 @@ ${sourceText.slice(0, 60000)}`;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    const effectiveTitle = appendToDeck ? appendToDeck.title : title;
     const validationError = validateDeckGenerationInput(
-      title,
+      effectiveTitle,
       combinedSourceText,
       cardCount,
-      quizCount
+      quizCount,
+      allowExtendedFlashcards
     );
     if (validationError) {
       setErrorMessage(validationError);
@@ -883,6 +919,16 @@ ${sourceText.slice(0, 60000)}`;
         }
       }
 
+      const existingCoverage = appendToDeck
+        ? buildExistingCoverageContext(appendToDeck)
+        : undefined;
+      const baseAvoidPrompts = existingCoverage
+        ? [
+            ...existingCoverage.existingFlashcardPrompts,
+            ...existingCoverage.existingQuizPrompts,
+          ]
+        : [];
+
       if (hasMultiSubdeckSplit) {
         // Multi-subdeck generation based on placed dividers (e.g. Before Midterm / After Midterm)
         const segmentPlans = splitSegments.map((segment, idx) => {
@@ -893,7 +939,12 @@ ${sourceText.slice(0, 60000)}`;
               : alloc.cardCount;
           const segQuiz =
             segCards === 0 && alloc.quizCount === 0 ? 1 : alloc.quizCount;
-          const batches = planGenerationBatches(segCards, segQuiz, batchSize);
+          const batches = planGenerationBatches(
+            segCards,
+            segQuiz,
+            batchSize,
+            allowExtendedFlashcards
+          );
           return { segment, batches };
         });
 
@@ -903,8 +954,9 @@ ${sourceText.slice(0, 60000)}`;
         );
         let completedBatchesAll = 0;
 
+        const targetParentId = appendToDeck ? appendToDeck.id : selectedParentDeckId;
         const parentDeckIdToUse =
-          selectedParentDeckId ??
+          targetParentId ??
           `deck-parent-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
         const createdSubdecks: StudyDeck[] = [];
@@ -912,8 +964,8 @@ ${sourceText.slice(0, 60000)}`;
         for (let segIdx = 0; segIdx < segmentPlans.length; segIdx++) {
           const { segment, batches } = segmentPlans[segIdx];
           const collectedPayloads: RawGeneratedDeckPayload[] = [];
-          const seenPrompts: string[] = [];
-          const subdeckPromptTitle = `${title.trim()} — ${segment.title}`;
+          const seenPrompts: string[] = [...baseAvoidPrompts];
+          const subdeckPromptTitle = `${effectiveTitle.trim()} — ${segment.title}`;
 
           for (const step of batches) {
             if (controller.signal.aborted) {
@@ -934,7 +986,8 @@ ${sourceText.slice(0, 60000)}`;
                 step,
                 segment.combinedText,
                 seenPrompts,
-                controller.signal
+                controller.signal,
+                existingCoverage
               );
             } else {
               const res = await runCloudGeminiBatch(
@@ -942,7 +995,8 @@ ${sourceText.slice(0, 60000)}`;
                 step,
                 segment.combinedText,
                 seenPrompts,
-                controller.signal
+                controller.signal,
+                existingCoverage
               );
               batchPayload = res.payload;
               finalModelLabel = res.modelUsed;
@@ -971,21 +1025,21 @@ ${sourceText.slice(0, 60000)}`;
           createdSubdecks.push({
             ...baseSubdeck,
             id: `${baseSubdeck.id}-sub-${segIdx + 1}`,
-            folderId: selectedFolderId,
+            folderId: appendToDeck ? (appendToDeck.folderId ?? null) : selectedFolderId,
             parentDeckId: parentDeckIdToUse,
           });
         }
 
         const createdBatch: StudyDeck[] = [];
-        if (!selectedParentDeckId) {
+        if (!targetParentId) {
           const overviewConcepts = createdSubdecks
             .flatMap((d) => d.concepts)
             .slice(0, 8);
           const allSourceRefs = toDeckSourceFileRefs(fileItems);
           const parentDeck: StudyDeck = {
             id: parentDeckIdToUse,
-            title: title.trim(),
-            subject: createdSubdecks[0]?.subject || title.trim(),
+            title: effectiveTitle.trim(),
+            subject: createdSubdecks[0]?.subject || effectiveTitle.trim(),
             updatedAt: new Date().toISOString().slice(0, 10),
             generatedBy: finalModelLabel,
             sourceSummary: `Organized into ${createdSubdecks.length} subdecks: ${createdSubdecks
@@ -1004,7 +1058,7 @@ ${sourceText.slice(0, 60000)}`;
           createdBatch.push(...createdSubdecks);
         }
 
-        const selectDeckId = !selectedParentDeckId
+        const selectDeckId = !targetParentId
           ? parentDeckIdToUse
           : createdSubdecks[0].id;
         const totalCardsCreated = createdSubdecks.reduce(
@@ -1015,7 +1069,7 @@ ${sourceText.slice(0, 60000)}`;
           (sum, d) => sum + d.quiz.length,
           0
         );
-        const createdTitle = title.trim();
+        const createdTitle = effectiveTitle.trim();
 
         const wasMinimized = minimizedRef.current;
         onDecksCreated(createdBatch, {
@@ -1042,10 +1096,15 @@ ${sourceText.slice(0, 60000)}`;
           onClose();
         }
       } else {
-        // Single-deck generation (unchanged flow)
-        const batches = planGenerationBatches(cardCount, quizCount, batchSize);
+        // Single-deck generation or non-redundant expansion of an existing deck
+        const batches = planGenerationBatches(
+          cardCount,
+          quizCount,
+          batchSize,
+          allowExtendedFlashcards
+        );
         const collectedPayloads: RawGeneratedDeckPayload[] = [];
-        const seenPrompts: string[] = [];
+        const seenPrompts: string[] = [...baseAvoidPrompts];
 
         for (const step of batches) {
           if (controller.signal.aborted) {
@@ -1055,26 +1114,28 @@ ${sourceText.slice(0, 60000)}`;
           const pctStart = Math.round((step.batchIndex / step.totalBatches) * 100);
           setProgressPct(Math.max(5, pctStart));
           setProgressNote(
-            `Batch ${step.batchIndex + 1} of ${step.totalBatches}: generating ${step.cardCount} card${step.cardCount === 1 ? '' : 's'} & ${step.quizCount} quiz item${step.quizCount === 1 ? '' : 's'} via ${provider === 'local' ? `Local Ollama (${activeLocalModel})` : 'Gemini 4'}...`
+            `${appendToDeck ? 'Expanding deck · ' : ''}Batch ${step.batchIndex + 1} of ${step.totalBatches}: generating ${step.cardCount} card${step.cardCount === 1 ? '' : 's'} & ${step.quizCount} quiz item${step.quizCount === 1 ? '' : 's'} via ${provider === 'local' ? `Local Ollama (${activeLocalModel})` : 'Gemini 4'}...`
           );
 
           let batchPayload: RawGeneratedDeckPayload;
           if (provider === 'local') {
             batchPayload = await runLocalOllamaBatch(
               activeLocalModel,
-              title.trim(),
+              effectiveTitle.trim(),
               step,
               combinedSourceText,
               seenPrompts,
-              controller.signal
+              controller.signal,
+              existingCoverage
             );
           } else {
             const res = await runCloudGeminiBatch(
-              title.trim(),
+              effectiveTitle.trim(),
               step,
               combinedSourceText,
               seenPrompts,
-              controller.signal
+              controller.signal,
+              existingCoverage
             );
             batchPayload = res.payload;
             finalModelLabel = res.modelUsed;
@@ -1093,35 +1154,62 @@ ${sourceText.slice(0, 60000)}`;
 
         const merged = mergeGeneratedPayloads(collectedPayloads);
         const deckSourceRefs = toDeckSourceFileRefs(fileItems);
-        const baseDeck = normalizeGeneratedDeck(
-          merged,
-          title,
-          finalModelLabel,
-          deckSourceRefs
-        );
-        const deck: StudyDeck = {
-          ...baseDeck,
-          folderId: selectedFolderId,
-          parentDeckId: selectedParentDeckId,
-        };
         const wasMinimized = minimizedRef.current;
-        onDecksCreated([deck], { autoSelect: !wasMinimized, selectDeckId: deck.id });
-        setTitle('');
-        setNotes('');
-        setSourceItems([]);
-        setFolderImportNotice(null);
-        setCustomDividerLabel('');
-        setProgressNote(null);
-        setProgressPct(0);
-        if (wasMinimized) {
-          setCompletedWhileMinimized({
-            id: deck.id,
-            title: deck.title,
-            cardCount: deck.flashcards.length,
-            quizCount: deck.quiz.length,
-          });
+
+        if (appendToDeck) {
+          const { updatedDeck, addedCards, addedQuiz } = appendGeneratedContentToDeck(
+            appendToDeck,
+            merged,
+            finalModelLabel,
+            deckSourceRefs
+          );
+          onDeckExpanded?.(updatedDeck, { autoSelect: !wasMinimized });
+          setNotes('');
+          setSourceItems([]);
+          setFolderImportNotice(null);
+          setCustomDividerLabel('');
+          setProgressNote(null);
+          setProgressPct(0);
+          if (wasMinimized) {
+            setCompletedWhileMinimized({
+              id: updatedDeck.id,
+              title: `${updatedDeck.title} (+${addedCards} cards, +${addedQuiz} quiz)`,
+              cardCount: updatedDeck.flashcards.length,
+              quizCount: updatedDeck.quiz.length,
+            });
+          } else {
+            onClose();
+          }
         } else {
-          onClose();
+          const baseDeck = normalizeGeneratedDeck(
+            merged,
+            effectiveTitle,
+            finalModelLabel,
+            deckSourceRefs
+          );
+          const deck: StudyDeck = {
+            ...baseDeck,
+            folderId: selectedFolderId,
+            parentDeckId: selectedParentDeckId,
+          };
+          onDecksCreated([deck], { autoSelect: !wasMinimized, selectDeckId: deck.id });
+          setTitle('');
+          setNotes('');
+          setSourceItems([]);
+          setFolderImportNotice(null);
+          setCustomDividerLabel('');
+          setProgressNote(null);
+          setProgressPct(0);
+          if (wasMinimized) {
+            setCompletedWhileMinimized({
+              id: deck.id,
+              title: deck.title,
+              cardCount: deck.flashcards.length,
+              quizCount: deck.quiz.length,
+            });
+          } else {
+            onClose();
+          }
         }
       }
     } catch (err) {
@@ -1154,11 +1242,17 @@ ${sourceText.slice(0, 60000)}`;
           planGenerationBatches(
             Math.max(alloc.cardCount, alloc.quizCount === 0 && cardCount > 0 ? 1 : 0),
             Math.max(alloc.quizCount, alloc.cardCount === 0 && cardCount === 0 ? 1 : 0),
-            batchSizeForPlan
+            batchSizeForPlan,
+            allowExtendedFlashcards
           ).length,
         0
       )
-    : planGenerationBatches(cardCount, quizCount, batchSizeForPlan).length;
+    : planGenerationBatches(
+        cardCount,
+        quizCount,
+        batchSizeForPlan,
+        allowExtendedFlashcards
+      ).length;
 
   // Non-blocking floating minimized dock so the user can keep browsing other decks
   if (minimized) {
@@ -1304,10 +1398,16 @@ ${sourceText.slice(0, 60000)}`;
               id="new-deck-modal-title"
               className="font-display text-lg font-semibold text-slate-950 dark:text-white"
             >
-              {selectedParentDeckId ? 'Generate Subdeck' : 'Generate Study Deck'}
+              {appendToDeck
+                ? `Add Files & Expand "${appendToDeck.title}"`
+                : selectedParentDeckId
+                ? 'Generate Subdeck'
+                : 'Generate Study Deck'}
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Import PDFs, PowerPoint slides (.pptx), Word docs (.docx), or notes — up to 100 flashcards and 100 quiz questions.
+              {appendToDeck
+                ? 'Upload additional files or notes. The model analyzes existing cards & topics to generate non-redundant breadth and depth.'
+                : 'Import PDFs, PowerPoint slides (.pptx), Word docs (.docx), or notes — default 100-card guardrail with unlock for unlimited flashcards.'}
             </p>
           </div>
           <div className="flex shrink-0 items-center gap-1">
@@ -1337,25 +1437,62 @@ ${sourceText.slice(0, 60000)}`;
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-5 overflow-y-auto p-6">
+          {appendToDeck && (
+            <div
+              role="status"
+              className="rounded-lg border border-blue-200 bg-blue-50/70 px-4 py-3 text-xs text-blue-950 dark:border-blue-900/60 dark:bg-blue-950/35 dark:text-blue-100"
+            >
+              <div className="font-semibold">
+                Non-Redundant Deck Expansion Active
+              </div>
+              <p className="mt-1 leading-relaxed text-blue-800 dark:text-blue-200">
+                Existing deck already covers{' '}
+                <span className="font-mono font-semibold tabular-nums">
+                  {appendToDeck.concepts.length}
+                </span>{' '}
+                topic{appendToDeck.concepts.length === 1 ? '' : 's'},{' '}
+                <span className="font-mono font-semibold tabular-nums">
+                  {appendToDeck.flashcards.length}
+                </span>{' '}
+                flashcard{appendToDeck.flashcards.length === 1 ? '' : 's'}, and{' '}
+                <span className="font-mono font-semibold tabular-nums">
+                  {appendToDeck.quiz.length}
+                </span>{' '}
+                quiz question{appendToDeck.quiz.length === 1 ? '' : 's'}
+                {appendToDeck.sourceFiles && appendToDeck.sourceFiles.length > 0
+                  ? ` across ${appendToDeck.sourceFiles.length} file${appendToDeck.sourceFiles.length === 1 ? '' : 's'}`
+                  : ''}
+                . New cards and quiz items will focus strictly on uncovered breadth and deeper synthesis, and existing spaced-repetition progress will stay untouched.
+              </p>
+            </div>
+          )}
+
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div>
               <label
                 htmlFor="deck-title-input"
                 className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300"
               >
-                Deck Title
+                {appendToDeck ? 'Target Deck (Expanding)' : 'Deck Title'}
               </label>
               <input
                 id="deck-title-input"
                 type="text"
-                value={title}
-                onChange={(e) => setTitle(e.target.value)}
+                value={appendToDeck ? appendToDeck.title : title}
+                readOnly={Boolean(appendToDeck)}
+                onChange={(e) => {
+                  if (!appendToDeck) setTitle(e.target.value);
+                }}
                 placeholder={
                   selectedParentDeckId
                     ? 'e.g. Week 4 — Memory Management & Paging'
                     : 'e.g. Midterm Review — Chapters 1–6'
                 }
-                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                className={`w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:text-slate-100 ${
+                  appendToDeck
+                    ? 'cursor-not-allowed bg-slate-100 dark:bg-slate-900/70'
+                    : 'bg-white dark:bg-slate-950'
+                }`}
               />
             </div>
 
@@ -1390,107 +1527,109 @@ ${sourceText.slice(0, 60000)}`;
             </div>
           </div>
 
-          {/* Course Folder & Optional Parent Deck (Subdeck Placement) */}
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <div>
-              <div className="mb-1.5 flex items-center justify-between gap-2">
-                <label
-                  htmlFor="deck-folder-select"
-                  className="text-xs font-medium text-slate-700 dark:text-slate-300"
-                >
-                  Course Folder
-                </label>
-                <button
-                  type="button"
-                  onClick={() => setCreatingFolder((prev) => !prev)}
-                  className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 hover:underline dark:text-blue-400"
-                >
-                  <FolderPlus className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>{creatingFolder ? 'Cancel' : 'New folder'}</span>
-                </button>
-              </div>
-
-              {creatingFolder ? (
-                <div className="flex gap-1.5">
-                  <input
-                    type="text"
-                    value={newFolderName}
-                    onChange={(e) => setNewFolderName(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
-                        e.preventDefault();
-                        handleQuickCreateFolder();
-                      }
-                    }}
-                    placeholder="e.g. CMPT 201 — Systems"
-                    aria-label="New course folder name"
-                    className="min-w-0 flex-1 rounded-lg border border-blue-500 bg-white px-3 py-2 text-sm text-slate-900 focus:outline-none dark:bg-slate-950 dark:text-slate-100"
-                  />
+          {/* Course Folder & Optional Parent Deck (Subdeck Placement — hidden in append mode) */}
+          {!appendToDeck && (
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div>
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="deck-folder-select"
+                    className="text-xs font-medium text-slate-700 dark:text-slate-300"
+                  >
+                    Course Folder
+                  </label>
                   <button
                     type="button"
-                    onClick={handleQuickCreateFolder}
-                    className="rounded-lg bg-blue-700 px-3 py-2 text-xs font-medium text-white hover:bg-blue-800 dark:bg-blue-600"
+                    onClick={() => setCreatingFolder((prev) => !prev)}
+                    className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 hover:underline dark:text-blue-400"
                   >
-                    Create
+                    <FolderPlus className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{creatingFolder ? 'Cancel' : 'New folder'}</span>
                   </button>
                 </div>
-              ) : (
+
+                {creatingFolder ? (
+                  <div className="flex gap-1.5">
+                    <input
+                      type="text"
+                      value={newFolderName}
+                      onChange={(e) => setNewFolderName(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleQuickCreateFolder();
+                        }
+                      }}
+                      placeholder="e.g. CMPT 201 — Systems"
+                      aria-label="New course folder name"
+                      className="min-w-0 flex-1 rounded-lg border border-blue-500 bg-white px-3 py-2 text-sm text-slate-900 focus:outline-none dark:bg-slate-950 dark:text-slate-100"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleQuickCreateFolder}
+                      className="rounded-lg bg-blue-700 px-3 py-2 text-xs font-medium text-white hover:bg-blue-800 dark:bg-blue-600"
+                    >
+                      Create
+                    </button>
+                  </div>
+                ) : (
+                  <select
+                    id="deck-folder-select"
+                    value={selectedFolderId ?? ''}
+                    onChange={(e) => {
+                      const nextFolder = e.target.value || null;
+                      setSelectedFolderId(nextFolder);
+                      if (selectedParentDeckId) {
+                        const parent = decks.find((d) => d.id === selectedParentDeckId);
+                        if ((parent?.folderId ?? null) !== nextFolder) {
+                          setSelectedParentDeckId(null);
+                        }
+                      }
+                    }}
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  >
+                    <option value="">Unfiled (No course folder)</option>
+                    {folders.map((folder) => (
+                      <option key={folder.id} value={folder.id}>
+                        {folder.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
+
+              <div>
+                <label
+                  htmlFor="deck-parent-select"
+                  className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300"
+                >
+                  Parent Deck (Optional Subdeck)
+                </label>
                 <select
-                  id="deck-folder-select"
-                  value={selectedFolderId ?? ''}
+                  id="deck-parent-select"
+                  value={selectedParentDeckId ?? ''}
                   onChange={(e) => {
-                    const nextFolder = e.target.value || null;
-                    setSelectedFolderId(nextFolder);
-                    if (selectedParentDeckId) {
-                      const parent = decks.find((d) => d.id === selectedParentDeckId);
-                      if ((parent?.folderId ?? null) !== nextFolder) {
-                        setSelectedParentDeckId(null);
+                    const nextParentId = e.target.value || null;
+                    setSelectedParentDeckId(nextParentId);
+                    if (nextParentId) {
+                      const parent = decks.find((d) => d.id === nextParentId);
+                      if (parent) {
+                        setSelectedFolderId(parent.folderId ?? null);
                       }
                     }
                   }}
                   className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 >
-                  <option value="">Unfiled (No course folder)</option>
-                  {folders.map((folder) => (
-                    <option key={folder.id} value={folder.id}>
-                      {folder.name}
+                  <option value="">None — Top-level deck</option>
+                  {parentCandidates.map((candidate) => (
+                    <option key={candidate.id} value={candidate.id}>
+                      {candidate.title}
                     </option>
                   ))}
                 </select>
-              )}
+              </div>
             </div>
-
-            <div>
-              <label
-                htmlFor="deck-parent-select"
-                className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300"
-              >
-                Parent Deck (Optional Subdeck)
-              </label>
-              <select
-                id="deck-parent-select"
-                value={selectedParentDeckId ?? ''}
-                onChange={(e) => {
-                  const nextParentId = e.target.value || null;
-                  setSelectedParentDeckId(nextParentId);
-                  if (nextParentId) {
-                    const parent = decks.find((d) => d.id === nextParentId);
-                    if (parent) {
-                      setSelectedFolderId(parent.folderId ?? null);
-                    }
-                  }
-                }}
-                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-              >
-                <option value="">None — Top-level deck</option>
-                {parentCandidates.map((candidate) => (
-                  <option key={candidate.id} value={candidate.id}>
-                    {candidate.title}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
+          )}
 
           {/* Tauri App Mode Only: Local Ollama Gemma 4 Auto-Detect, Smart Fallback, & One-Click Download Banner */}
           {isTauriApp && provider === 'local' && (
@@ -1603,19 +1742,22 @@ ${sourceText.slice(0, 60000)}`;
                   htmlFor="card-count-input"
                   className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300"
                 >
-                  Flashcards (0–{MAX_FLASHCARDS})
+                  {allowExtendedFlashcards
+                    ? 'Flashcards (Unlimited)'
+                    : `Flashcards (0–${MAX_FLASHCARDS})`}
                 </label>
                 <input
                   id="card-count-input"
                   type="number"
                   min={0}
-                  max={MAX_FLASHCARDS}
+                  max={allowExtendedFlashcards ? undefined : MAX_FLASHCARDS}
                   value={cardCount}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const parsed = Math.max(0, Number.parseInt(e.target.value || '0', 10) || 0);
                     setCardCount(
-                      Math.min(MAX_FLASHCARDS, Math.max(0, Number.parseInt(e.target.value || '0', 10)))
-                    )
-                  }
+                      allowExtendedFlashcards ? parsed : Math.min(MAX_FLASHCARDS, parsed)
+                    );
+                  }}
                   className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm tabular-nums text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 />
               </div>
@@ -1637,7 +1779,7 @@ ${sourceText.slice(0, 60000)}`;
                     setQuizCount(
                       Math.min(
                         MAX_QUIZ_QUESTIONS,
-                        Math.max(0, Number.parseInt(e.target.value || '0', 10))
+                        Math.max(0, Number.parseInt(e.target.value || '0', 10) || 0)
                       )
                     )
                   }
@@ -1668,9 +1810,49 @@ ${sourceText.slice(0, 60000)}`;
                     </button>
                   );
                 })}
+                {allowExtendedFlashcards && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCardCount(150);
+                      setQuizCount(40);
+                    }}
+                    className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                      cardCount === 150 && quizCount === 40
+                        ? 'border-blue-600 bg-blue-50 text-blue-800 dark:border-blue-500 dark:bg-blue-950/50 dark:text-blue-200'
+                        : 'border-amber-200 bg-amber-50/70 text-amber-800 hover:border-amber-300 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-300'
+                    }`}
+                  >
+                    Comprehensive (150 / 40)
+                  </button>
+                )}
               </div>
               <span className="font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400">
                 {plannedBatchesCount} batch{plannedBatchesCount === 1 ? '' : 'es'} planned
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2 dark:border-slate-800 dark:bg-slate-950/50">
+              <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300">
+                <input
+                  id="unlock-extended-cards-checkbox"
+                  type="checkbox"
+                  checked={allowExtendedFlashcards}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    setAllowExtendedFlashcards(next);
+                    if (!next && cardCount > MAX_FLASHCARDS) {
+                      setCardCount(MAX_FLASHCARDS);
+                    }
+                  }}
+                  className="h-3.5 w-3.5 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+                />
+                <span>Unlock &gt;100 flashcards per generation (no deck card limit)</span>
+              </label>
+              <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                {allowExtendedFlashcards
+                  ? 'Extended mode active — larger runs split into multiple batches.'
+                  : 'Default 100-card guardrail helps avoid API usage spikes.'}
               </span>
             </div>
           </div>
@@ -2177,7 +2359,13 @@ ${sourceText.slice(0, 60000)}`;
                 {submitting && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
                 <span>
                   {submitting
-                    ? 'Generating...'
+                    ? appendToDeck
+                      ? 'Expanding Deck...'
+                      : 'Generating...'
+                    : appendToDeck
+                    ? hasMultiSubdeckSplit
+                      ? `Add ${splitSegments.length} Subdecks`
+                      : 'Expand Deck'
                     : hasMultiSubdeckSplit
                     ? `Generate ${splitSegments.length} Subdecks`
                     : selectedParentDeckId

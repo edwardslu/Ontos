@@ -1,22 +1,28 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
+  ArrowUpRight,
   Check,
   CheckCircle2,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Copy,
   CornerDownRight,
   ExternalLink,
   Eye,
   EyeOff,
+  FilePlus2,
   FileText,
   Folder,
   FolderInput,
   FolderOpen,
   FolderPlus,
+  GitMerge,
+  GripVertical,
   Layers,
   Loader2,
   Moon,
+  MoveRight,
   Pencil,
   Plus,
   RotateCcw,
@@ -27,7 +33,9 @@ import {
 } from 'lucide-react';
 import type {
   BackendSettings,
+  Flashcard,
   MasteryRating,
+  QuizQuestion,
   SourceCitation,
   StudyDeck,
   StudyFolder,
@@ -35,6 +43,7 @@ import type {
 import {
   buildDeckTree,
   getDeckBreadcrumb,
+  getDescendantDeckIds,
   getDirectSubdecks,
   getValidParentCandidates,
   type DeckTreeNode,
@@ -55,8 +64,23 @@ import {
 } from '../utils/tauriBridge.ts';
 import { gradeFreeResponseDirect } from '../utils/desktopGemini.ts';
 import { SourcePreviewModal } from './SourcePreviewModal.tsx';
+import { ContextMenu, type ContextMenuItem } from './ContextMenu.tsx';
+import {
+  EditDeckModal,
+  FlashcardEditorModal,
+  MergeConfirmModal,
+  QuizEditorModal,
+  TransferFlashcardModal,
+  type MergePromptState,
+  type TransferFlashcardState,
+} from './DeckEditModals.tsx';
 
 type StudyTab = 'flashcards' | 'quiz' | 'graph';
+
+type ActiveDragPayload =
+  | { kind: 'deck'; deckId: string }
+  | { kind: 'subdeck'; deckId: string }
+  | { kind: 'flashcard'; deckId: string; cardId: string };
 
 interface StudyWorkspaceProps {
   folders: StudyFolder[];
@@ -76,7 +100,24 @@ interface StudyWorkspaceProps {
     targetFolderId: string | null,
     targetParentDeckId: string | null
   ) => void;
-  onOpenNewDeck: (opts?: { folderId?: string | null; parentDeckId?: string | null }) => void;
+  onPromoteSubdeck: (subdeckId: string, targetFolderId?: string | null) => void;
+  onMergeDecks: (sourceDeckId: string, targetDeckId: string, mergedTitle?: string) => void;
+  onMergeSubdecks: (
+    sourceSubdeckId: string,
+    targetSubdeckId: string,
+    mergedTitle?: string
+  ) => void;
+  onTransferFlashcard: (
+    sourceDeckId: string,
+    cardId: string,
+    targetDeckId: string,
+    mode: 'copy' | 'move'
+  ) => void;
+  onOpenNewDeck: (opts?: {
+    folderId?: string | null;
+    parentDeckId?: string | null;
+    appendToDeckId?: string | null;
+  }) => void;
   onJumpToBackends: () => void;
 }
 
@@ -94,6 +135,10 @@ export function StudyWorkspace({
   onRenameFolder,
   onDeleteFolder,
   onMoveDeck,
+  onPromoteSubdeck,
+  onMergeDecks,
+  onMergeSubdecks,
+  onTransferFlashcard,
   onOpenNewDeck,
   onJumpToBackends,
 }: StudyWorkspaceProps) {
@@ -119,6 +164,31 @@ export function StudyWorkspace({
   const [movingDeckId, setMovingDeckId] = useState<string | null>(null);
   const [moveFolderDraft, setMoveFolderDraft] = useState<string>('');
   const [moveParentDraft, setMoveParentDraft] = useState<string>('');
+
+  // Editing, Drag-and-Drop, Merge & Context Menu state
+  const [editingDeck, setEditingDeck] = useState<StudyDeck | null>(null);
+  const [flashcardEditor, setFlashcardEditor] = useState<{
+    open: boolean;
+    card: Flashcard | null;
+  }>({ open: false, card: null });
+  const [quizEditor, setQuizEditor] = useState<{
+    open: boolean;
+    question: QuizQuestion | null;
+  }>({ open: false, question: null });
+  const [mergePrompt, setMergePrompt] = useState<MergePromptState | null>(null);
+  const [transferPrompt, setTransferPrompt] = useState<TransferFlashcardState | null>(null);
+  const [activeDrag, setActiveDrag] = useState<ActiveDragPayload | null>(null);
+  const [dropTarget, setDropTarget] = useState<{
+    kind: 'folder' | 'deck' | 'pullout';
+    id: string;
+  } | null>(null);
+  const [contextMenu, setContextMenu] = useState<{
+    open: boolean;
+    x: number;
+    y: number;
+    heading: string;
+    items: ContextMenuItem[];
+  }>({ open: false, x: 0, y: 0, heading: '', items: [] });
 
   // Quiz state
   const [selectedOptions, setSelectedOptions] = useState<Record<string, number>>({});
@@ -348,9 +418,458 @@ export function StudyWorkspace({
     setMovingDeckId(null);
   };
 
+  // --- CRUD Handlers for Deck, Flashcards, and Quiz Questions ---
+  const handleSaveDeckEdit = (patch: {
+    title: string;
+    subject: string;
+    sourceSummary: string;
+  }) => {
+    if (!editingDeck) return;
+    onUpdateDeck({
+      ...editingDeck,
+      ...patch,
+      updatedAt: new Date().toISOString().slice(0, 10),
+    });
+  };
+
+  const handleSaveFlashcard = (draft: {
+    front: string;
+    back: string;
+    conceptId: string;
+    source?: SourceCitation;
+  }) => {
+    const today = new Date().toISOString().slice(0, 10);
+    if (flashcardEditor.card) {
+      const targetId = flashcardEditor.card.id;
+      onUpdateDeck({
+        ...activeDeck,
+        updatedAt: today,
+        flashcards: activeDeck.flashcards.map((fc) =>
+          fc.id === targetId
+            ? {
+                ...fc,
+                front: draft.front,
+                back: draft.back,
+                conceptId: draft.conceptId,
+                source: draft.source,
+              }
+            : fc
+        ),
+      });
+    } else {
+      const newCard: Flashcard = {
+        id: `${activeDeck.id}-fc-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        front: draft.front,
+        back: draft.back,
+        conceptId: draft.conceptId,
+        easeFactor: 2.5,
+        intervalDays: 0,
+        repetitions: 0,
+        source: draft.source,
+      };
+      const nextCards = [...activeDeck.flashcards, newCard];
+      onUpdateDeck({
+        ...activeDeck,
+        updatedAt: today,
+        flashcards: nextCards,
+      });
+      setCardIndex(nextCards.length - 1);
+      setFlipped(false);
+    }
+  };
+
+  const handleDeleteFlashcard = (cardId: string) => {
+    const nextCards = activeDeck.flashcards.filter((fc) => fc.id !== cardId);
+    onUpdateDeck({
+      ...activeDeck,
+      updatedAt: new Date().toISOString().slice(0, 10),
+      flashcards: nextCards,
+    });
+    setFlipped(false);
+    setCardIndex((prev) => Math.max(0, Math.min(prev, nextCards.length - 1)));
+  };
+
+  const handleSaveQuizQuestion = (draft: Omit<QuizQuestion, 'id'>) => {
+    const today = new Date().toISOString().slice(0, 10);
+    if (quizEditor.question) {
+      const targetId = quizEditor.question.id;
+      onUpdateDeck({
+        ...activeDeck,
+        updatedAt: today,
+        quiz: activeDeck.quiz.map((q) =>
+          q.id === targetId ? { ...draft, id: targetId } : q
+        ),
+      });
+    } else {
+      const newQ: QuizQuestion = {
+        ...draft,
+        id: `${activeDeck.id}-q-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      };
+      onUpdateDeck({
+        ...activeDeck,
+        updatedAt: today,
+        quiz: [...activeDeck.quiz, newQ],
+      });
+    }
+  };
+
+  const handleDeleteQuizQuestion = (questionId: string) => {
+    onUpdateDeck({
+      ...activeDeck,
+      updatedAt: new Date().toISOString().slice(0, 10),
+      quiz: activeDeck.quiz.filter((q) => q.id !== questionId),
+    });
+  };
+
+  // --- Drag-and-Drop Helpers ---
+  const parseDragPayload = (e: React.DragEvent): ActiveDragPayload | null => {
+    if (activeDrag) return activeDrag;
+    try {
+      const raw = e.dataTransfer.getData('application/x-quizzedlet-drag');
+      if (raw) return JSON.parse(raw) as ActiveDragPayload;
+    } catch {
+      // Ignore malformed dataTransfer
+    }
+    return null;
+  };
+
+  const startDragPayload = (e: React.DragEvent, payload: ActiveDragPayload) => {
+    setActiveDrag(payload);
+    e.dataTransfer.effectAllowed = 'copyMove';
+    try {
+      e.dataTransfer.setData('application/x-quizzedlet-drag', JSON.stringify(payload));
+      e.dataTransfer.setData('text/plain', payload.kind === 'flashcard' ? payload.cardId : payload.deckId);
+    } catch {
+      // Some environments disallow custom MIME types
+    }
+  };
+
+  const clearDragState = () => {
+    setActiveDrag(null);
+    setDropTarget(null);
+  };
+
+  const canDropOnDeck = (drag: ActiveDragPayload | null, targetDeck: StudyDeck): string | null => {
+    if (!drag) return null;
+    if (drag.kind === 'flashcard') {
+      return drag.deckId !== targetDeck.id ? 'Copy / Move card' : null;
+    }
+    if (drag.deckId === targetDeck.id) return null;
+    const draggedDeck = decks.find((d) => d.id === drag.deckId);
+    if (!draggedDeck) return null;
+    // Prevent dropping onto a descendant
+    const descendants = getDescendantDeckIds(decks, drag.deckId);
+    if (descendants.has(targetDeck.id)) return null;
+
+    const draggedIsSubdeck = Boolean(draggedDeck.parentDeckId);
+    const targetIsSubdeck = Boolean(targetDeck.parentDeckId);
+
+    if (draggedIsSubdeck && targetIsSubdeck) {
+      return 'Merge subdecks';
+    }
+    if (!draggedIsSubdeck && !targetIsSubdeck) {
+      return 'Merge into subdecks';
+    }
+    if (draggedIsSubdeck && !targetIsSubdeck && draggedDeck.parentDeckId !== targetDeck.id) {
+      return 'Move under deck';
+    }
+    return null;
+  };
+
+  const handleDropOnFolder = (e: React.DragEvent, targetFolderId: string | null) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const drag = parseDragPayload(e);
+    clearDragState();
+    if (!drag || drag.kind === 'flashcard') return;
+
+    const draggedDeck = decks.find((d) => d.id === drag.deckId);
+    if (!draggedDeck) return;
+
+    if (draggedDeck.parentDeckId) {
+      // Pulling a subdeck out onto a folder or Unfiled promotes it into its own standalone deck
+      onPromoteSubdeck(draggedDeck.id, targetFolderId);
+    } else {
+      onMoveDeck(draggedDeck.id, targetFolderId, null);
+    }
+  };
+
+  const handleDropOnDeck = (e: React.DragEvent, targetDeck: StudyDeck) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const drag = parseDragPayload(e);
+    clearDragState();
+    if (!drag) return;
+
+    if (drag.kind === 'flashcard') {
+      if (drag.deckId !== targetDeck.id) {
+        setTransferPrompt({
+          sourceDeckId: drag.deckId,
+          cardId: drag.cardId,
+          targetDeckId: targetDeck.id,
+        });
+      }
+      return;
+    }
+
+    if (drag.deckId === targetDeck.id) return;
+    const draggedDeck = decks.find((d) => d.id === drag.deckId);
+    if (!draggedDeck) return;
+    const descendants = getDescendantDeckIds(decks, drag.deckId);
+    if (descendants.has(targetDeck.id)) return;
+
+    const draggedIsSubdeck = Boolean(draggedDeck.parentDeckId);
+    const targetIsSubdeck = Boolean(targetDeck.parentDeckId);
+
+    if (draggedIsSubdeck && targetIsSubdeck) {
+      setMergePrompt({
+        mode: 'subdecks-combine',
+        sourceDeckId: draggedDeck.id,
+        targetDeckId: targetDeck.id,
+      });
+    } else if (!draggedIsSubdeck && !targetIsSubdeck) {
+      setMergePrompt({
+        mode: 'decks-into-subdecks',
+        sourceDeckId: draggedDeck.id,
+        targetDeckId: targetDeck.id,
+      });
+    } else if (draggedIsSubdeck && !targetIsSubdeck && draggedDeck.parentDeckId !== targetDeck.id) {
+      onMoveDeck(draggedDeck.id, targetDeck.folderId ?? null, targetDeck.id);
+    }
+  };
+
+  // --- Right-Click Context Menu Builders ---
+  const openFolderContextMenu = (e: React.MouseEvent, folder: StudyFolder | null) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const items: ContextMenuItem[] = [
+      {
+        id: 'new-deck',
+        label: folder ? `New Deck in "${folder.name}"` : 'New Unfiled Deck',
+        icon: <Plus className="h-3.5 w-3.5" />,
+        onSelect: () => onOpenNewDeck({ folderId: folder?.id ?? null, parentDeckId: null }),
+      },
+    ];
+    if (folder) {
+      items.push(
+        {
+          id: 'rename-folder',
+          label: 'Rename Folder',
+          icon: <Pencil className="h-3.5 w-3.5" />,
+          onSelect: () => {
+            setRenamingFolderId(folder.id);
+            setRenameFolderDraft(folder.name);
+          },
+        },
+        {
+          id: 'delete-folder',
+          label: 'Delete Folder (Keep Decks)',
+          icon: <Trash2 className="h-3.5 w-3.5" />,
+          danger: true,
+          dividerBefore: true,
+          onSelect: () => onDeleteFolder(folder.id),
+        }
+      );
+    }
+    setContextMenu({
+      open: true,
+      x: e.clientX,
+      y: e.clientY,
+      heading: folder ? folder.name : 'Unfiled Decks',
+      items,
+    });
+  };
+
+  const openDeckContextMenu = (e: React.MouseEvent, deck: StudyDeck) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const isSubdeck = Boolean(deck.parentDeckId);
+    const otherTopDecks = decks.filter((d) => d.id !== deck.id && !d.parentDeckId);
+    const otherSubdecks = decks.filter((d) => d.id !== deck.id && Boolean(d.parentDeckId));
+
+    const items: ContextMenuItem[] = [
+      {
+        id: 'edit-deck',
+        label: isSubdeck ? 'Edit Subdeck…' : 'Edit Deck…',
+        icon: <Pencil className="h-3.5 w-3.5" />,
+        onSelect: () => setEditingDeck(deck),
+      },
+      {
+        id: 'expand-deck',
+        label: 'Add Files & Expand Deck…',
+        icon: <FilePlus2 className="h-3.5 w-3.5" />,
+        onSelect: () => onOpenNewDeck({ appendToDeckId: deck.id }),
+      },
+      {
+        id: 'add-subdeck',
+        label: 'Add Subdeck…',
+        icon: <Plus className="h-3.5 w-3.5" />,
+        onSelect: () =>
+          onOpenNewDeck({ folderId: deck.folderId ?? null, parentDeckId: deck.id }),
+      },
+      {
+        id: 'move-deck',
+        label: 'Move to Folder / Parent…',
+        icon: <FolderInput className="h-3.5 w-3.5" />,
+        dividerBefore: true,
+        onSelect: () => handleOpenMoveDrawer(deck),
+      },
+    ];
+
+    if (isSubdeck) {
+      items.push(
+        {
+          id: 'promote-subdeck',
+          label: 'Pull Out as Standalone Deck',
+          icon: <ArrowUpRight className="h-3.5 w-3.5" />,
+          onSelect: () => onPromoteSubdeck(deck.id),
+        },
+        {
+          id: 'merge-subdeck',
+          label: 'Merge into Another Subdeck…',
+          icon: <GitMerge className="h-3.5 w-3.5" />,
+          disabled: otherSubdecks.length === 0,
+          onSelect: () =>
+            setMergePrompt({
+              mode: 'subdecks-combine',
+              sourceDeckId: deck.id,
+              targetDeckId: '',
+            }),
+        }
+      );
+    } else {
+      items.push({
+        id: 'merge-deck',
+        label: 'Merge with Another Deck…',
+        icon: <GitMerge className="h-3.5 w-3.5" />,
+        disabled: otherTopDecks.length === 0,
+        onSelect: () =>
+          setMergePrompt({
+            mode: 'decks-into-subdecks',
+            sourceDeckId: deck.id,
+            targetDeckId: '',
+          }),
+      });
+    }
+
+    if (decks.length > 1) {
+      items.push({
+        id: 'delete-deck',
+        label: isSubdeck ? 'Delete Subdeck' : 'Delete Deck',
+        icon: <Trash2 className="h-3.5 w-3.5" />,
+        danger: true,
+        dividerBefore: true,
+        onSelect: () => onDeleteDeck(deck.id),
+      });
+    }
+
+    setContextMenu({
+      open: true,
+      x: e.clientX,
+      y: e.clientY,
+      heading: deck.title,
+      items,
+    });
+  };
+
+  const openFlashcardContextMenu = (e: React.MouseEvent, card: Flashcard) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const hasOtherDecks = decks.length > 1;
+    setContextMenu({
+      open: true,
+      x: e.clientX,
+      y: e.clientY,
+      heading: `Flashcard ${cardIndex + 1} of ${activeDeck.flashcards.length}`,
+      items: [
+        {
+          id: 'edit-card',
+          label: 'Edit Flashcard…',
+          icon: <Pencil className="h-3.5 w-3.5" />,
+          onSelect: () => setFlashcardEditor({ open: true, card }),
+        },
+        {
+          id: 'add-card',
+          label: 'Add New Flashcard…',
+          icon: <Plus className="h-3.5 w-3.5" />,
+          onSelect: () => setFlashcardEditor({ open: true, card: null }),
+        },
+        {
+          id: 'copy-card',
+          label: 'Copy to Deck / Subdeck…',
+          icon: <Copy className="h-3.5 w-3.5" />,
+          dividerBefore: true,
+          disabled: !hasOtherDecks,
+          onSelect: () =>
+            setTransferPrompt({
+              sourceDeckId: activeDeck.id,
+              cardId: card.id,
+              targetDeckId: '',
+              preferredMode: 'copy',
+            }),
+        },
+        {
+          id: 'move-card',
+          label: 'Move to Deck / Subdeck…',
+          icon: <MoveRight className="h-3.5 w-3.5" />,
+          disabled: !hasOtherDecks,
+          onSelect: () =>
+            setTransferPrompt({
+              sourceDeckId: activeDeck.id,
+              cardId: card.id,
+              targetDeckId: '',
+              preferredMode: 'move',
+            }),
+        },
+        {
+          id: 'delete-card',
+          label: 'Delete Flashcard',
+          icon: <Trash2 className="h-3.5 w-3.5" />,
+          danger: true,
+          dividerBefore: true,
+          onSelect: () => handleDeleteFlashcard(card.id),
+        },
+      ],
+    });
+  };
+
+  const openQuizContextMenu = (e: React.MouseEvent, question: QuizQuestion, idx: number) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setContextMenu({
+      open: true,
+      x: e.clientX,
+      y: e.clientY,
+      heading: `Question ${idx + 1}`,
+      items: [
+        {
+          id: 'edit-quiz',
+          label: 'Edit Question…',
+          icon: <Pencil className="h-3.5 w-3.5" />,
+          onSelect: () => setQuizEditor({ open: true, question }),
+        },
+        {
+          id: 'add-quiz',
+          label: 'Add New Question…',
+          icon: <Plus className="h-3.5 w-3.5" />,
+          onSelect: () => setQuizEditor({ open: true, question: null }),
+        },
+        {
+          id: 'delete-quiz',
+          label: 'Delete Question',
+          icon: <Trash2 className="h-3.5 w-3.5" />,
+          danger: true,
+          dividerBefore: true,
+          onSelect: () => handleDeleteQuizQuestion(question.id),
+        },
+      ],
+    });
+  };
+
   const renderDeckNode = (node: DeckTreeNode) => {
     const { deck, depth, children, subdeckCount } = node;
     const isSelected = deck.id === activeDeck.id;
+    const isSubdeck = Boolean(deck.parentDeckId);
     const m = calculateDeckMastery(deck);
     const hasChildren = children.length > 0;
     const isCollapsed = Boolean(collapsedDecks[deck.id]);
@@ -358,18 +877,63 @@ export function StudyWorkspace({
     const validParents = isMoving
       ? getValidParentCandidates(decks, deck.id)
       : [];
+    const dropHint = canDropOnDeck(activeDrag, deck);
+    const isDragTarget =
+      dropTarget?.kind === 'deck' && dropTarget.id === deck.id && Boolean(dropHint);
 
     return (
       <li key={deck.id}>
         <div
+          draggable
+          data-deck-id={deck.id}
+          onDragStart={(e) => {
+            e.stopPropagation();
+            startDragPayload(e, {
+              kind: isSubdeck ? 'subdeck' : 'deck',
+              deckId: deck.id,
+            });
+          }}
+          onDragEnd={clearDragState}
+          onDragOver={(e) => {
+            if (!canDropOnDeck(activeDrag, deck)) return;
+            e.preventDefault();
+            e.stopPropagation();
+            if (dropTarget?.kind !== 'deck' || dropTarget.id !== deck.id) {
+              setDropTarget({ kind: 'deck', id: deck.id });
+            }
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setDropTarget((prev) =>
+                prev?.kind === 'deck' && prev.id === deck.id ? null : prev
+              );
+            }
+          }}
+          onDrop={(e) => handleDropOnDeck(e, deck)}
+          onContextMenu={(e) => openDeckContextMenu(e, deck)}
           className={`group relative transition-colors ${
-            isSelected
+            isDragTarget
+              ? 'bg-blue-100/90 ring-2 ring-inset ring-blue-600 dark:bg-blue-950/70 dark:ring-blue-400'
+              : isSelected
               ? 'bg-blue-50/80 dark:bg-blue-950/35'
               : 'hover:bg-slate-50 dark:hover:bg-slate-900/60'
           }`}
-          style={{ paddingLeft: `${12 + Math.min(depth, 4) * 16}px` }}
+          style={{ paddingLeft: `${10 + Math.min(depth, 4) * 16}px` }}
         >
+          {isDragTarget && dropHint && (
+            <div className="pointer-events-none flex items-center justify-between bg-blue-700 px-2.5 py-0.5 text-[10px] font-semibold text-white">
+              <span>{dropHint}</span>
+            </div>
+          )}
+
           <div className="flex items-start gap-1 py-2.5 pr-2">
+            <span
+              title="Drag to move, pull out, or merge"
+              className="mt-0.5 inline-flex h-5 w-4 shrink-0 cursor-grab items-center justify-center text-slate-300 opacity-60 group-hover:opacity-100 dark:text-slate-600"
+            >
+              <GripVertical className="h-3.5 w-3.5" aria-hidden="true" />
+            </span>
+
             {hasChildren ? (
               <button
                 type="button"
@@ -389,7 +953,7 @@ export function StudyWorkspace({
                 )}
               </button>
             ) : (
-              <span className="mt-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center text-slate-300 dark:text-slate-700">
+              <span className="mt-0.5 inline-flex h-5 w-4 shrink-0 items-center justify-center text-slate-300 dark:text-slate-700">
                 {depth > 0 ? <CornerDownRight className="h-3 w-3" aria-hidden="true" /> : null}
               </span>
             )}
@@ -421,6 +985,15 @@ export function StudyWorkspace({
             </button>
 
             <div className="flex shrink-0 items-center gap-0.5 opacity-80 transition-opacity group-hover:opacity-100">
+              <button
+                type="button"
+                title={isSubdeck ? 'Edit subdeck' : 'Edit deck'}
+                aria-label={`Edit deck '${deck.title}'`}
+                onClick={() => setEditingDeck(deck)}
+                className="inline-flex h-6 w-6 items-center justify-center rounded text-slate-400 hover:bg-slate-200/70 hover:text-slate-800 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+              >
+                <Pencil className="h-3 w-3" />
+              </button>
               <button
                 type="button"
                 title="Add subdeck"
@@ -607,15 +1180,70 @@ export function StudyWorkspace({
           </form>
         )}
 
+        {activeDrag?.kind === 'subdeck' && (
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              setDropTarget({ kind: 'pullout', id: 'standalone' });
+            }}
+            onDragLeave={() =>
+              setDropTarget((prev) => (prev?.kind === 'pullout' ? null : prev))
+            }
+            onDrop={(e) => {
+              e.preventDefault();
+              const drag = parseDragPayload(e);
+              clearDragState();
+              if (drag?.kind === 'subdeck') {
+                onPromoteSubdeck(drag.deckId);
+              }
+            }}
+            className={`mx-3 my-2 flex items-center justify-center gap-1.5 rounded-lg border border-dashed px-3 py-2 text-xs font-medium transition-colors ${
+              dropTarget?.kind === 'pullout'
+                ? 'border-blue-600 bg-blue-50 text-blue-800 dark:border-blue-400 dark:bg-blue-950/50 dark:text-blue-200'
+                : 'border-slate-300 bg-slate-50 text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'
+            }`}
+          >
+            <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Drop here to pull out as standalone deck</span>
+          </div>
+        )}
+
         <div className="divide-y divide-slate-100 dark:divide-slate-900">
           {folderGroups.map((group) => {
             const groupKey = group.folder?.id ?? '__unfiled__';
             const isCollapsed = Boolean(collapsedFolders[groupKey]);
             const isRenaming = group.folder && renamingFolderId === group.folder.id;
+            const isFolderDropActive =
+              dropTarget?.kind === 'folder' &&
+              dropTarget.id === groupKey &&
+              (activeDrag?.kind === 'deck' || activeDrag?.kind === 'subdeck');
 
             return (
               <section key={groupKey} aria-label={group.folder ? group.folder.name : 'Unfiled Decks'}>
-                <div className="group flex items-center justify-between gap-1 bg-slate-50/70 px-3 py-2 dark:bg-slate-900/40">
+                <div
+                  data-folder-id={groupKey}
+                  onContextMenu={(e) => openFolderContextMenu(e, group.folder)}
+                  onDragOver={(e) => {
+                    if (!activeDrag || activeDrag.kind === 'flashcard') return;
+                    e.preventDefault();
+                    if (dropTarget?.kind !== 'folder' || dropTarget.id !== groupKey) {
+                      setDropTarget({ kind: 'folder', id: groupKey });
+                    }
+                  }}
+                  onDragLeave={(e) => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                      setDropTarget((prev) =>
+                        prev?.kind === 'folder' && prev.id === groupKey ? null : prev
+                      );
+                    }
+                  }}
+                  onDrop={(e) => handleDropOnFolder(e, group.folder?.id ?? null)}
+                  className={`group flex items-center justify-between gap-1 px-3 py-2 transition-colors ${
+                    isFolderDropActive
+                      ? 'bg-blue-100/90 ring-2 ring-inset ring-blue-600 dark:bg-blue-950/60 dark:ring-blue-400'
+                      : 'bg-slate-50/70 dark:bg-slate-900/40'
+                  }`}
+                >
                   {isRenaming && group.folder ? (
                     <form
                       onSubmit={(e) => {
@@ -805,6 +1433,24 @@ export function StudyWorkspace({
               <span aria-hidden="true">·</span>
               <button
                 type="button"
+                onClick={() => setEditingDeck(activeDeck)}
+                className="inline-flex items-center gap-1 font-medium text-slate-700 hover:text-blue-700 dark:text-slate-300 dark:hover:text-blue-400"
+              >
+                <Pencil className="h-3 w-3" aria-hidden="true" />
+                <span>Edit Deck</span>
+              </button>
+              <span aria-hidden="true">·</span>
+              <button
+                type="button"
+                onClick={() => onOpenNewDeck({ appendToDeckId: activeDeck.id })}
+                className="inline-flex items-center gap-1 font-medium text-blue-700 hover:underline dark:text-blue-400"
+              >
+                <FilePlus2 className="h-3 w-3" aria-hidden="true" />
+                <span>Add Files &amp; Expand</span>
+              </button>
+              <span aria-hidden="true">·</span>
+              <button
+                type="button"
                 onClick={() =>
                   onOpenNewDeck({
                     folderId: activeDeck.folderId ?? null,
@@ -816,6 +1462,19 @@ export function StudyWorkspace({
                 <Plus className="h-3 w-3" aria-hidden="true" />
                 <span>Add Subdeck</span>
               </button>
+              {activeDeck.parentDeckId && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <button
+                    type="button"
+                    onClick={() => onPromoteSubdeck(activeDeck.id)}
+                    className="inline-flex items-center gap-1 font-medium text-slate-700 hover:text-blue-700 dark:text-slate-300 dark:hover:text-blue-400"
+                  >
+                    <ArrowUpRight className="h-3 w-3" aria-hidden="true" />
+                    <span>Pull Out as Deck</span>
+                  </button>
+                </>
+              )}
             </div>
             <h1 className="mt-1 font-display text-2xl font-bold tracking-tight text-slate-950 sm:text-3xl dark:text-white">
               {activeDeck.title}
@@ -916,6 +1575,12 @@ export function StudyWorkspace({
                   <button
                     key={sub.id}
                     type="button"
+                    draggable
+                    onDragStart={(e) =>
+                      startDragPayload(e, { kind: 'subdeck', deckId: sub.id })
+                    }
+                    onDragEnd={clearDragState}
+                    onContextMenu={(e) => openDeckContextMenu(e, sub)}
                     onClick={() => onSelectDeck(sub.id)}
                     className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-left transition-colors hover:border-blue-400 dark:border-slate-800 dark:bg-slate-900 dark:hover:border-blue-600"
                   >
@@ -946,45 +1611,120 @@ export function StudyWorkspace({
             <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
               {directSubdecks.length > 0
                 ? 'Choose a subdeck below (or from the sidebar) to review its flashcards, quizzes, and concept map.'
-                : 'This deck has no direct flashcards. Add a subdeck or generate new cards to start studying.'}
+                : 'This deck has no direct flashcards. Add a flashcard manually or upload files to generate new cards.'}
             </p>
-            {directSubdecks.length > 0 && (
-              <div className="mt-4 flex flex-wrap gap-2">
-                {directSubdecks.map((sub) => (
-                  <button
-                    key={sub.id}
-                    type="button"
-                    onClick={() => onSelectDeck(sub.id)}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500"
-                  >
-                    <span>Open {sub.title}</span>
-                    <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
-                  </button>
-                ))}
-              </div>
-            )}
+            <div className="mt-4 flex flex-wrap gap-2">
+              {directSubdecks.map((sub) => (
+                <button
+                  key={sub.id}
+                  type="button"
+                  onClick={() => onSelectDeck(sub.id)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500"
+                >
+                  <span>Open {sub.title}</span>
+                  <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={() => setFlashcardEditor({ open: true, card: null })}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+              >
+                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Add Flashcard</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onOpenNewDeck({ appendToDeckId: activeDeck.id })}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3.5 py-2 text-xs font-medium text-blue-800 hover:bg-blue-100 dark:border-blue-900/60 dark:bg-blue-950/40 dark:text-blue-200"
+              >
+                <FilePlus2 className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Add Files &amp; Expand</span>
+              </button>
+            </div>
           </div>
         )}
 
         {tab === 'flashcards' && currentCard && (
           <div className="mt-6 max-w-3xl">
-            <div className="mb-3 flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
               <span className="font-mono tabular-nums">
                 Card {cardIndex + 1} of {activeDeck.flashcards.length} · Interval {currentCard.intervalDays}d · Ease {currentCard.easeFactor.toFixed(2)}
               </span>
-              <span className="hidden sm:inline">Press Space to flip</span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setFlashcardEditor({ open: true, card: currentCard })}
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:border-slate-300 hover:text-slate-950 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300 dark:hover:text-white"
+                >
+                  <Pencil className="h-3 w-3" aria-hidden="true" />
+                  <span>Edit Card</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFlashcardEditor({ open: true, card: null })}
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:border-slate-300 hover:text-slate-950 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300 dark:hover:text-white"
+                >
+                  <Plus className="h-3 w-3" aria-hidden="true" />
+                  <span>Add Card</span>
+                </button>
+                {decks.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setTransferPrompt({
+                        sourceDeckId: activeDeck.id,
+                        cardId: currentCard.id,
+                        targetDeckId: '',
+                      })
+                    }
+                    className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:border-slate-300 hover:text-slate-950 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300 dark:hover:text-white"
+                  >
+                    <Copy className="h-3 w-3" aria-hidden="true" />
+                    <span>Copy / Move</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => handleDeleteFlashcard(currentCard.id)}
+                  aria-label="Delete current flashcard"
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-red-600 hover:border-red-200 hover:bg-red-50 dark:border-slate-800 dark:bg-slate-900 dark:text-red-400 dark:hover:bg-red-950/40"
+                >
+                  <Trash2 className="h-3 w-3" aria-hidden="true" />
+                  <span>Delete</span>
+                </button>
+              </div>
             </div>
 
-            <div className="overflow-hidden rounded-xl border border-slate-200 bg-white transition-colors hover:border-slate-300 dark:border-slate-800 dark:bg-slate-900 dark:hover:border-slate-700">
+            <div
+              draggable
+              data-testid="active-flashcard-surface"
+              onDragStart={(e) =>
+                startDragPayload(e, {
+                  kind: 'flashcard',
+                  deckId: activeDeck.id,
+                  cardId: currentCard.id,
+                })
+              }
+              onDragEnd={clearDragState}
+              onContextMenu={(e) => openFlashcardContextMenu(e, currentCard)}
+              className="overflow-hidden rounded-xl border border-slate-200 bg-white transition-colors hover:border-slate-300 dark:border-slate-800 dark:bg-slate-900 dark:hover:border-slate-700"
+            >
               <button
                 type="button"
                 onClick={() => setFlipped((prev) => !prev)}
                 aria-label={flipped ? 'Show flashcard question' : 'Reveal flashcard answer'}
                 className="flex min-h-[240px] w-full flex-col justify-between p-8 text-left focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-blue-600"
               >
-                <span className="text-xs font-medium text-blue-700 dark:text-blue-400">
-                  {flipped ? 'Answer' : 'Prompt'}
-                </span>
+                <div className="flex w-full items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-blue-700 dark:text-blue-400">
+                    {flipped ? 'Answer' : 'Prompt'}
+                  </span>
+                  <span className="inline-flex items-center gap-1 text-[11px] text-slate-400 dark:text-slate-500">
+                    <GripVertical className="h-3 w-3" aria-hidden="true" />
+                    <span className="hidden sm:inline">Drag to deck or right-click</span>
+                  </span>
+                </div>
                 <p className="my-6 text-lg leading-relaxed font-medium text-slate-950 sm:text-xl dark:text-slate-100">
                   {flipped ? currentCard.back : currentCard.front}
                 </p>
@@ -1191,28 +1931,34 @@ export function StudyWorkspace({
                     ? 'Open any subdeck below to take its quiz.'
                     : 'This deck was generated with 0 quiz questions.'}
                 </p>
-                {directSubdecks.length > 0 && (
-                  <div className="mt-4 flex flex-wrap gap-2">
-                    {directSubdecks.map((sub) => (
-                      <button
-                        key={sub.id}
-                        type="button"
-                        onClick={() => onSelectDeck(sub.id)}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500"
-                      >
-                        <span>Quiz: {sub.title}</span>
-                        <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
-                      </button>
-                    ))}
-                  </div>
-                )}
+                <div className="mt-4 flex flex-wrap gap-2">
+                  {directSubdecks.map((sub) => (
+                    <button
+                      key={sub.id}
+                      type="button"
+                      onClick={() => onSelectDeck(sub.id)}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500"
+                    >
+                      <span>Quiz: {sub.title}</span>
+                      <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() => setQuizEditor({ open: true, question: null })}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                  >
+                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Add Question</span>
+                  </button>
+                </div>
               </div>
             );
           }
 
           return (
             <div className="mt-6 max-w-3xl space-y-5">
-              {/* Filter, Pagination & Reset Bar */}
+              {/* Filter, Pagination, Add & Reset Bar */}
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="inline-flex items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-900">
                   {(
@@ -1240,7 +1986,15 @@ export function StudyWorkspace({
                   ))}
                 </div>
 
-                <div className="flex items-center gap-3">
+                <div className="flex flex-wrap items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setQuizEditor({ open: true, question: null })}
+                    className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:border-slate-300 hover:text-slate-950 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300 dark:hover:text-white"
+                  >
+                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Add Question</span>
+                  </button>
                   {totalPages > 1 && (
                     <div className="flex items-center gap-1.5 font-mono text-xs tabular-nums text-slate-600 dark:text-slate-400">
                       <button
@@ -1296,10 +2050,33 @@ export function StudyWorkspace({
                   return (
                     <article
                       key={q.id}
+                      onContextMenu={(e) => openQuizContextMenu(e, q, idx)}
                       className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900"
                     >
-                      <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                        Question {idx + 1} of {activeDeck.quiz.length} · Multiple Choice
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                          Question {idx + 1} of {activeDeck.quiz.length} · Multiple Choice
+                        </div>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => setQuizEditor({ open: true, question: q })}
+                            aria-label={`Edit question ${idx + 1}`}
+                            title="Edit question"
+                            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-400 hover:bg-slate-100 hover:text-slate-800 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteQuizQuestion(q.id)}
+                            aria-label={`Delete question ${idx + 1}`}
+                            title="Delete question"
+                            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/50 dark:hover:text-red-400"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
                       </div>
                       <h2 className="mt-1.5 text-base font-semibold text-slate-950 dark:text-white">
                         {q.prompt}
@@ -1389,10 +2166,33 @@ export function StudyWorkspace({
                 return (
                   <article
                     key={q.id}
+                    onContextMenu={(e) => openQuizContextMenu(e, q, idx)}
                     className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900"
                   >
-                    <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                      Question {idx + 1} of {activeDeck.quiz.length} · Free-Response Rubric
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                        Question {idx + 1} of {activeDeck.quiz.length} · Free-Response Rubric
+                      </div>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => setQuizEditor({ open: true, question: q })}
+                          aria-label={`Edit question ${idx + 1}`}
+                          title="Edit question"
+                          className="inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-400 hover:bg-slate-100 hover:text-slate-800 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteQuizQuestion(q.id)}
+                          aria-label={`Delete question ${idx + 1}`}
+                          title="Delete question"
+                          className="inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/50 dark:hover:text-red-400"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
                     </div>
                     <h2 className="mt-1.5 text-base font-semibold text-slate-950 dark:text-white">
                       {q.prompt}
@@ -1645,6 +2445,63 @@ export function StudyWorkspace({
       <SourcePreviewModal
         result={sourcePreview}
         onClose={() => setSourcePreview(null)}
+      />
+
+      <EditDeckModal
+        deck={editingDeck}
+        onClose={() => setEditingDeck(null)}
+        onSave={handleSaveDeckEdit}
+      />
+
+      <FlashcardEditorModal
+        open={flashcardEditor.open}
+        card={flashcardEditor.card}
+        concepts={activeDeck.concepts}
+        onClose={() => setFlashcardEditor({ open: false, card: null })}
+        onSave={handleSaveFlashcard}
+      />
+
+      <QuizEditorModal
+        open={quizEditor.open}
+        question={quizEditor.question}
+        concepts={activeDeck.concepts}
+        onClose={() => setQuizEditor({ open: false, question: null })}
+        onSave={handleSaveQuizQuestion}
+      />
+
+      <MergeConfirmModal
+        state={mergePrompt}
+        decks={decks}
+        onClose={() => setMergePrompt(null)}
+        onConfirm={(mode, sourceId, targetId, mergedTitle) => {
+          if (mode === 'decks-into-subdecks') {
+            onMergeDecks(sourceId, targetId, mergedTitle);
+          } else {
+            onMergeSubdecks(sourceId, targetId, mergedTitle);
+          }
+        }}
+      />
+
+      <TransferFlashcardModal
+        state={transferPrompt}
+        decks={decks}
+        onClose={() => setTransferPrompt(null)}
+        onTransfer={(sourceDeckId, cardId, targetDeckId, mode) => {
+          onTransferFlashcard(sourceDeckId, cardId, targetDeckId, mode);
+          if (mode === 'move' && sourceDeckId === activeDeck.id) {
+            setFlipped(false);
+            setCardIndex((prev) => Math.max(0, Math.min(prev, activeDeck.flashcards.length - 2)));
+          }
+        }}
+      />
+
+      <ContextMenu
+        open={contextMenu.open}
+        x={contextMenu.x}
+        y={contextMenu.y}
+        heading={contextMenu.heading}
+        items={contextMenu.items}
+        onClose={() => setContextMenu((prev) => ({ ...prev, open: false }))}
       />
     </div>
   );

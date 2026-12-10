@@ -5,6 +5,7 @@ import type {
 } from '../types/quizzedlet.ts';
 import {
   MAX_SOURCE_CHARS,
+  type ExistingDeckCoverage,
   type RawGeneratedDeckPayload,
 } from './studyEngine.ts';
 
@@ -19,6 +20,7 @@ export interface DirectDeckBatchParams {
   batchIndex: number;
   totalBatches: number;
   avoidPrompts: string[];
+  existingCoverage?: ExistingDeckCoverage;
 }
 
 /**
@@ -37,11 +39,29 @@ export async function generateDeckBatchDirect(
 
   const avoidClause =
     params.avoidPrompts.length > 0
-      ? `\nDo NOT repeat or closely paraphrase any of these already-generated prompts:\n- ${params.avoidPrompts.slice(-40).join('\n- ')}`
+      ? `\nDo NOT repeat or closely paraphrase any of these already-existing or already-generated prompts:\n- ${params.avoidPrompts.slice(-120).join('\n- ')}`
       : '';
 
+  const expansionClause = params.existingCoverage
+    ? [
+        `\nEXPANSION MODE — NON-REDUNDANT BREADTH & DEPTH ANALYSIS:`,
+        `You are expanding an existing deck that already has ${params.existingCoverage.existingCardCount} flashcards and ${params.existingCoverage.existingQuizCount} quiz questions.`,
+        params.existingCoverage.existingSourceFiles.length > 0
+          ? `Already ingested source files: ${params.existingCoverage.existingSourceFiles.join(', ')}.`
+          : '',
+        params.existingCoverage.coveredTopics.length > 0
+          ? `Already covered topics/concepts:\n- ${params.existingCoverage.coveredTopics.join('\n- ')}`
+          : '',
+        `Analyze what is already covered above vs. the newly added files below. Generate ONLY fresh, non-redundant questions that expand both BREADTH (uncovered topics/definitions) and DEPTH (edge cases, trade-offs, synthesis across new and existing topics).`,
+      ]
+        .filter(Boolean)
+        .join('\n')
+    : '';
+
   const conceptDirective = params.includeConcepts
-    ? '- 3 to 5 prerequisite concept nodes (tier 0 = foundational, tier 1 = intermediate, tier 2 = synthesis) and directed prerequisite edges connecting them'
+    ? params.existingCoverage
+      ? '- 2 to 5 NEW prerequisite concept nodes (and directed edges) for newly introduced topics not already in the existing deck'
+      : '- 3 to 5 prerequisite concept nodes (tier 0 = foundational, tier 1 = intermediate, tier 2 = synthesis) and directed prerequisite edges connecting them'
     : '- Return empty arrays [] for concepts and edges (already generated in batch 1)';
 
   const batchContext =
@@ -51,7 +71,7 @@ export async function generateDeckBatchDirect(
 
   const response = await ai.models.generateContent({
     model: modelName,
-    contents: `Generate a rigorous, accurate study deck titled "${params.title.trim()}" from the source notes below.${batchContext}
+    contents: `Generate a rigorous, accurate study deck titled "${params.title.trim()}" from the source notes below.${batchContext}${expansionClause}
 Produce:
 - A 1-2 sentence subject label and sourceSummary
 ${conceptDirective}
@@ -63,7 +83,7 @@ Source Notes:
 ${params.notes.slice(0, MAX_SOURCE_CHARS)}`,
     config: {
       systemInstruction:
-        'You are Quizzedlet, an academic study synthesizer. Output clean, accurate, well-structured JSON adhering strictly to the schema. Ensure every conceptId references one of your generated concepts (or "c1" if concepts are omitted in continuation batches), and include accurate source fileId, fileName, and page/slide numbers whenever source headers are present.',
+        'You are Quizzedlet, an academic study synthesizer. Output clean, accurate, well-structured JSON adhering strictly to the schema. Ensure every conceptId references one of your generated concepts (or "c1" if concepts are omitted in continuation batches), avoid repeating already-covered topics/questions, and include accurate source fileId, fileName, and page/slide numbers whenever source headers are present.',
       thinkingConfig: {
         thinkingLevel:
           params.workload === 'reasoning' ? ThinkingLevel.HIGH : ThinkingLevel.LOW,

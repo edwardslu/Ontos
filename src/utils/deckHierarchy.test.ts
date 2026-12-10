@@ -7,7 +7,11 @@ import {
   deleteFolderKeepDecks,
   getDeckBreadcrumb,
   getValidParentCandidates,
+  mergeDecksIntoParentWithSubdecks,
+  mergeSubdecks,
   moveDeckInHierarchy,
+  promoteSubdeckToTopLevel,
+  transferFlashcardBetweenDecks,
 } from './deckHierarchy.ts';
 
 function makeDeck(
@@ -122,4 +126,106 @@ test('deleteFolderKeepDecks and deleteDeckPromoteChildren preserve user decks sa
   assert.equal(afterDeckDel[0].id, 'd-child');
   assert.equal(afterDeckDel[0].parentDeckId, null);
   assert.equal(afterDeckDel[0].folderId, 'f-cmpt201');
+});
+
+test('promoteSubdeckToTopLevel pulls a subdeck out into its own standalone deck', () => {
+  const decks = [
+    makeDeck('d-root', 'OS', 'f-cmpt201', null, 3),
+    makeDeck('d-sub', 'Signals', 'f-cmpt201', 'd-root', 4),
+    makeDeck('d-grandchild', 'SIGKILL', 'f-cmpt201', 'd-sub', 2),
+  ];
+
+  const promoted = promoteSubdeckToTopLevel(decks, 'd-sub', 'f-math');
+  const sub = promoted.find((d) => d.id === 'd-sub');
+  const grandchild = promoted.find((d) => d.id === 'd-grandchild');
+  assert.equal(sub?.parentDeckId, null);
+  assert.equal(sub?.folderId, 'f-math');
+  assert.equal(grandchild?.parentDeckId, 'd-sub');
+  assert.equal(grandchild?.folderId, 'f-math');
+});
+
+test('mergeDecksIntoParentWithSubdecks combines two decks into a parent deck with both as subdecks', () => {
+  const decks = [
+    makeDeck('d-a', 'Midterm 1', 'f-cmpt201', null, 3),
+    makeDeck('d-b', 'Midterm 2', 'f-cmpt201', null, 4),
+  ];
+
+  const { decks: merged, mergedParentId } = mergeDecksIntoParentWithSubdecks(
+    decks,
+    'd-b',
+    'd-a',
+    'CMPT 201 Combined'
+  );
+
+  const parent = merged.find((d) => d.id === mergedParentId);
+  assert.ok(parent);
+  assert.equal(parent.title, 'CMPT 201 Combined');
+  assert.equal(parent.parentDeckId, null);
+  assert.equal(parent.folderId, 'f-cmpt201');
+  assert.equal(merged.find((d) => d.id === 'd-a')?.parentDeckId, mergedParentId);
+  assert.equal(merged.find((d) => d.id === 'd-b')?.parentDeckId, mergedParentId);
+});
+
+test('mergeSubdecks combines flashcards, quiz, and sourceFiles without duplicates and removes source subdeck', () => {
+  const subA: StudyDeck = {
+    ...makeDeck('sub-a', 'Signals Pt 1', 'f-cmpt201', 'd-root', 1),
+    flashcards: [
+      { id: 'c1', front: 'What is SIGINT?', back: 'Interrupt', conceptId: 'c1', easeFactor: 2.5, intervalDays: 1, repetitions: 1 },
+    ],
+    sourceFiles: [{ fileId: 'f1', fileName: 'signals.pdf', format: 'PDF', mimeType: 'application/pdf', unitLabel: 'pages', unitCount: 5 }],
+  };
+  const subB: StudyDeck = {
+    ...makeDeck('sub-b', 'Signals Pt 2', 'f-cmpt201', 'd-root', 2),
+    flashcards: [
+      { id: 'c2', front: 'What is SIGINT?', back: 'Duplicate front ignored', conceptId: 'c1', easeFactor: 2.5, intervalDays: 0, repetitions: 0 },
+      { id: 'c3', front: 'What is SIGTERM?', back: 'Termination request', conceptId: 'c1', easeFactor: 2.5, intervalDays: 0, repetitions: 0 },
+    ],
+    sourceFiles: [
+      { fileId: 'f1', fileName: 'signals.pdf', format: 'PDF', mimeType: 'application/pdf', unitLabel: 'pages', unitCount: 5 },
+      { fileId: 'f2', fileName: 'signals2.pdf', format: 'PDF', mimeType: 'application/pdf', unitLabel: 'pages', unitCount: 3 },
+    ],
+  };
+
+  const { decks: merged, mergedDeckId } = mergeSubdecks(
+    [makeDeck('d-root', 'OS', 'f-cmpt201', null, 0), subA, subB],
+    'sub-b',
+    'sub-a',
+    'Signals Complete'
+  );
+
+  assert.equal(mergedDeckId, 'sub-a');
+  assert.equal(merged.some((d) => d.id === 'sub-b'), false);
+  const combined = merged.find((d) => d.id === 'sub-a')!;
+  assert.equal(combined.title, 'Signals Complete');
+  assert.equal(combined.flashcards.length, 2);
+  assert.equal(combined.sourceFiles?.length, 2);
+});
+
+test('transferFlashcardBetweenDecks copies or moves a flashcard and preserves its source file ref', () => {
+  const deckA: StudyDeck = {
+    ...makeDeck('d-a', 'Deck A', null, null, 0),
+    sourceFiles: [{ fileId: 'f1', fileName: 'lec1.pdf', format: 'PDF', mimeType: 'application/pdf', unitLabel: 'pages', unitCount: 10 }],
+    flashcards: [
+      {
+        id: 'fc-move-1',
+        front: 'What is fork()?',
+        back: 'Creates a child process.',
+        conceptId: 'c1',
+        easeFactor: 2.5,
+        intervalDays: 1,
+        repetitions: 1,
+        source: { fileId: 'f1', fileName: 'lec1.pdf', pageOrSlideNumber: 4 },
+      },
+    ],
+  };
+  const deckB = makeDeck('d-b', 'Deck B', null, null, 1);
+
+  const copied = transferFlashcardBetweenDecks([deckA, deckB], 'd-a', 'fc-move-1', 'd-b', 'copy');
+  assert.equal(copied.find((d) => d.id === 'd-a')?.flashcards.length, 1);
+  assert.equal(copied.find((d) => d.id === 'd-b')?.flashcards.length, 2);
+  assert.equal(copied.find((d) => d.id === 'd-b')?.sourceFiles?.some((f) => f.fileId === 'f1'), true);
+
+  const moved = transferFlashcardBetweenDecks([deckA, deckB], 'd-a', 'fc-move-1', 'd-b', 'move');
+  assert.equal(moved.find((d) => d.id === 'd-a')?.flashcards.length, 0);
+  assert.equal(moved.find((d) => d.id === 'd-b')?.flashcards.length, 2);
 });

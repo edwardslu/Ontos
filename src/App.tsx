@@ -22,7 +22,11 @@ import type {
 import {
   deleteDeckPromoteChildren,
   deleteFolderKeepDecks,
+  mergeDecksIntoParentWithSubdecks,
+  mergeSubdecks,
   moveDeckInHierarchy,
+  promoteSubdeckToTopLevel,
+  transferFlashcardBetweenDecks,
 } from './utils/deckHierarchy.ts';
 import { probeOllamaModels } from './utils/ollamaClient.ts';
 import { isTauriRuntime } from './utils/tauriBridge.ts';
@@ -86,7 +90,8 @@ export default function App() {
   const [newDeckTarget, setNewDeckTarget] = useState<{
     folderId: string | null;
     parentDeckId: string | null;
-  }>({ folderId: null, parentDeckId: null });
+    appendToDeckId: string | null;
+  }>({ folderId: null, parentDeckId: null, appendToDeckId: null });
 
   // Sync light/dark class on <html>
   useEffect(() => {
@@ -198,6 +203,54 @@ export default function App() {
     );
   };
 
+  const handlePromoteSubdeck = (subdeckId: string, targetFolderId?: string | null) => {
+    setDecks((prev) => promoteSubdeckToTopLevel(prev, subdeckId, targetFolderId));
+  };
+
+  const handleMergeDecks = (
+    sourceDeckId: string,
+    targetDeckId: string,
+    mergedTitle?: string
+  ) => {
+    let nextActiveId = targetDeckId;
+    setDecks((prev) => {
+      const result = mergeDecksIntoParentWithSubdecks(
+        prev,
+        sourceDeckId,
+        targetDeckId,
+        mergedTitle
+      );
+      nextActiveId = result.mergedParentId;
+      return result.decks;
+    });
+    setActiveDeckId(nextActiveId);
+  };
+
+  const handleMergeSubdecks = (
+    sourceSubdeckId: string,
+    targetSubdeckId: string,
+    mergedTitle?: string
+  ) => {
+    let nextActiveId = targetSubdeckId;
+    setDecks((prev) => {
+      const result = mergeSubdecks(prev, sourceSubdeckId, targetSubdeckId, mergedTitle);
+      nextActiveId = result.mergedDeckId;
+      return result.decks;
+    });
+    setActiveDeckId(nextActiveId);
+  };
+
+  const handleTransferFlashcard = (
+    sourceDeckId: string,
+    cardId: string,
+    targetDeckId: string,
+    mode: 'copy' | 'move'
+  ) => {
+    setDecks((prev) =>
+      transferFlashcardBetweenDecks(prev, sourceDeckId, cardId, targetDeckId, mode)
+    );
+  };
+
   const handleUpdateDeck = (updated: StudyDeck) => {
     setDecks((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
   };
@@ -215,6 +268,7 @@ export default function App() {
   const handleOpenNewDeck = (opts?: {
     folderId?: string | null;
     parentDeckId?: string | null;
+    appendToDeckId?: string | null;
   }) => {
     // If modal is already open & minimized (e.g. generating in background), restore it without losing progress
     if (newDeckModalOpen && newDeckMinimized) {
@@ -224,6 +278,7 @@ export default function App() {
     setNewDeckTarget({
       folderId: opts?.folderId ?? null,
       parentDeckId: opts?.parentDeckId ?? null,
+      appendToDeckId: opts?.appendToDeckId ?? null,
     });
     setNewDeckMinimized(false);
     setNewDeckModalOpen(true);
@@ -240,6 +295,21 @@ export default function App() {
       setActiveView('study');
     }
   };
+
+  const handleDeckExpanded = (
+    updatedDeck: StudyDeck,
+    options?: { autoSelect?: boolean }
+  ) => {
+    setDecks((prev) => prev.map((d) => (d.id === updatedDeck.id ? updatedDeck : d)));
+    if (options?.autoSelect !== false) {
+      setActiveDeckId(updatedDeck.id);
+      setActiveView('study');
+    }
+  };
+
+  const appendToDeck = newDeckTarget.appendToDeckId
+    ? decks.find((d) => d.id === newDeckTarget.appendToDeckId) ?? null
+    : null;
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
@@ -264,6 +334,10 @@ export default function App() {
           onRenameFolder={handleRenameFolder}
           onDeleteFolder={handleDeleteFolder}
           onMoveDeck={handleMoveDeck}
+          onPromoteSubdeck={handlePromoteSubdeck}
+          onMergeDecks={handleMergeDecks}
+          onMergeSubdecks={handleMergeSubdecks}
+          onTransferFlashcard={handleTransferFlashcard}
           onOpenNewDeck={handleOpenNewDeck}
           onJumpToBackends={() => setActiveView('backends')}
         />
@@ -300,6 +374,7 @@ export default function App() {
         decks={decks}
         initialFolderId={newDeckTarget.folderId}
         initialParentDeckId={newDeckTarget.parentDeckId}
+        appendToDeck={appendToDeck}
         onCreateFolder={handleCreateFolder}
         onUpdateSettings={(patch) => setSettings((prev) => ({ ...prev, ...patch }))}
         onUpdateOllamaState={(patch) => setOllamaState((prev) => ({ ...prev, ...patch }))}
@@ -316,6 +391,7 @@ export default function App() {
           setNewDeckModalOpen(false);
         }}
         onDecksCreated={handleDecksCreated}
+        onDeckExpanded={handleDeckExpanded}
       />
     </div>
   );

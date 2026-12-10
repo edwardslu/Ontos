@@ -242,3 +242,334 @@ export function moveDeckInHierarchy(
     return d;
   });
 }
+
+/**
+ * Promotes a subdeck out of its parent so it becomes a standalone top-level deck.
+ * Optionally assigns it to a specific course folder (or null for Unfiled); otherwise keeps its current folder.
+ */
+export function promoteSubdeckToTopLevel(
+  decks: StudyDeck[],
+  subdeckId: string,
+  targetFolderId?: string | null
+): StudyDeck[] {
+  const target = decks.find((d) => d.id === subdeckId);
+  if (!target) return decks;
+
+  const resolvedFolderId =
+    targetFolderId !== undefined ? targetFolderId : (target.folderId ?? null);
+
+  return moveDeckInHierarchy(decks, subdeckId, resolvedFolderId, null);
+}
+
+/**
+ * Merges two decks by turning their contents into subdecks under a combined parent deck.
+ * - If `targetDeck` is already a container parent (has subdecks and 0 direct cards/quiz),
+ *   `sourceDeck` is nested directly beneath `targetDeck` (and `mergedTitle` updates the parent title if supplied).
+ * - Otherwise, a new parent container deck is created and BOTH `targetDeck` and `sourceDeck`
+ *   become its direct subdecks so all original contents stay cleanly organized.
+ */
+export function mergeDecksIntoParentWithSubdecks(
+  decks: StudyDeck[],
+  sourceDeckId: string,
+  targetDeckId: string,
+  mergedTitle?: string
+): { decks: StudyDeck[]; mergedParentId: string } {
+  if (sourceDeckId === targetDeckId) {
+    return { decks, mergedParentId: targetDeckId };
+  }
+  const sourceDeck = decks.find((d) => d.id === sourceDeckId);
+  const targetDeck = decks.find((d) => d.id === targetDeckId);
+  if (!sourceDeck || !targetDeck) {
+    return { decks, mergedParentId: targetDeckId };
+  }
+
+  // Prevent cycles (cannot merge a deck into its own descendant or vice versa)
+  const sourceDescendants = getDescendantDeckIds(decks, sourceDeckId);
+  const targetDescendants = getDescendantDeckIds(decks, targetDeckId);
+  if (sourceDescendants.has(targetDeckId) || targetDescendants.has(sourceDeckId)) {
+    return { decks, mergedParentId: targetDeckId };
+  }
+
+  const targetChildren = getDirectSubdecks(decks, targetDeckId);
+  const targetIsPureContainer =
+    targetChildren.length > 0 &&
+    targetDeck.flashcards.length === 0 &&
+    targetDeck.quiz.length === 0;
+
+  if (targetIsPureContainer) {
+    const updatedTargetTitle = mergedTitle?.trim() || targetDeck.title;
+    const withUpdatedTitle = decks.map((d) =>
+      d.id === targetDeckId
+        ? {
+            ...d,
+            title: updatedTargetTitle,
+            updatedAt: new Date().toISOString().slice(0, 10),
+          }
+        : d
+    );
+    return {
+      decks: moveDeckInHierarchy(
+        withUpdatedTitle,
+        sourceDeckId,
+        targetDeck.folderId ?? null,
+        targetDeckId
+      ),
+      mergedParentId: targetDeckId,
+    };
+  }
+
+  const parentFolderId = targetDeck.folderId ?? sourceDeck.folderId ?? null;
+  const parentDeckId = targetDeck.parentDeckId ?? null;
+  const newParentId = `deck-merged-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const combinedTitle =
+    mergedTitle?.trim() || `${targetDeck.title} & ${sourceDeck.title}`;
+
+  const mergedParent: StudyDeck = {
+    id: newParentId,
+    title: combinedTitle,
+    subject:
+      targetDeck.subject === sourceDeck.subject
+        ? targetDeck.subject
+        : `${targetDeck.subject} / ${sourceDeck.subject}`,
+    updatedAt: new Date().toISOString().slice(0, 10),
+    sourceSummary: `Combined deck containing subdecks: ${targetDeck.title}, ${sourceDeck.title}.`,
+    generatedBy: 'Merged Deck',
+    folderId: parentFolderId,
+    parentDeckId,
+    flashcards: [],
+    quiz: [],
+    concepts: [],
+    edges: [],
+  };
+
+  let nextDecks = [mergedParent, ...decks];
+  nextDecks = moveDeckInHierarchy(nextDecks, targetDeckId, parentFolderId, newParentId);
+  nextDecks = moveDeckInHierarchy(nextDecks, sourceDeckId, parentFolderId, newParentId);
+
+  return { decks: nextDecks, mergedParentId: newParentId };
+}
+
+/**
+ * Merges `sourceSubdeckId` into `targetSubdeckId` into a single combined subdeck.
+ * Deduplicates flashcards (by front), quiz questions (by prompt), and sourceFiles (by fileId),
+ * remaps colliding concept IDs safely, promotes children of the absorbed subdeck, and removes `sourceSubdeckId`.
+ */
+export function mergeSubdecks(
+  decks: StudyDeck[],
+  sourceSubdeckId: string,
+  targetSubdeckId: string,
+  mergedTitle?: string
+): { decks: StudyDeck[]; mergedDeckId: string } {
+  if (sourceSubdeckId === targetSubdeckId) {
+    return { decks, mergedDeckId: targetSubdeckId };
+  }
+  const source = decks.find((d) => d.id === sourceSubdeckId);
+  const target = decks.find((d) => d.id === targetSubdeckId);
+  if (!source || !target) {
+    return { decks, mergedDeckId: targetSubdeckId };
+  }
+
+  const sourceDescendants = getDescendantDeckIds(decks, sourceSubdeckId);
+  if (sourceDescendants.has(targetSubdeckId)) {
+    return { decks, mergedDeckId: targetSubdeckId };
+  }
+
+  // Merge concepts without ID collisions
+  const existingConceptIds = new Set(target.concepts.map((c) => c.id));
+  const conceptIdMap = new Map<string, string>();
+  const mergedConcepts = [...target.concepts];
+  const existingLabels = new Map(
+    target.concepts.map((c) => [c.label.trim().toLowerCase(), c.id])
+  );
+
+  for (const c of source.concepts) {
+    const labelKey = c.label.trim().toLowerCase();
+    const existingByLabel = existingLabels.get(labelKey);
+    if (existingByLabel) {
+      conceptIdMap.set(c.id, existingByLabel);
+      continue;
+    }
+    let nextId = c.id;
+    let suffix = 1;
+    while (existingConceptIds.has(nextId)) {
+      nextId = `${c.id}_m${suffix++}`;
+    }
+    existingConceptIds.add(nextId);
+    existingLabels.set(labelKey, nextId);
+    conceptIdMap.set(c.id, nextId);
+    const tierCount = mergedConcepts.filter((mc) => mc.tier === c.tier).length;
+    mergedConcepts.push({
+      ...c,
+      id: nextId,
+      x: 110 + tierCount * 210,
+      y: 75 + c.tier * 115,
+    });
+  }
+
+  const remapConceptId = (id: string) =>
+    conceptIdMap.get(id) ?? (existingConceptIds.has(id) ? id : mergedConcepts[0]?.id ?? id);
+
+  // Merge edges (deduplicated)
+  const edgeKeys = new Set(target.edges.map((e) => `${e.from}->${e.to}:${e.relation}`));
+  const mergedEdges = [...target.edges];
+  for (const e of source.edges) {
+    const from = remapConceptId(e.from);
+    const to = remapConceptId(e.to);
+    const key = `${from}->${to}:${e.relation}`;
+    if (from !== to && !edgeKeys.has(key)) {
+      edgeKeys.add(key);
+      mergedEdges.push({ ...e, from, to });
+    }
+  }
+
+  // Merge flashcards (deduplicated by front)
+  const cardFronts = new Set(target.flashcards.map((fc) => fc.front.trim().toLowerCase()));
+  const cardIds = new Set(target.flashcards.map((fc) => fc.id));
+  const mergedFlashcards = [...target.flashcards];
+  for (const fc of source.flashcards) {
+    const key = fc.front.trim().toLowerCase();
+    if (key && !cardFronts.has(key)) {
+      cardFronts.add(key);
+      let nextId = fc.id;
+      while (cardIds.has(nextId)) {
+        nextId = `${fc.id}-m`;
+      }
+      cardIds.add(nextId);
+      mergedFlashcards.push({
+        ...fc,
+        id: nextId,
+        conceptId: remapConceptId(fc.conceptId),
+      });
+    }
+  }
+
+  // Merge quiz questions (deduplicated by prompt)
+  const quizPrompts = new Set(target.quiz.map((q) => q.prompt.trim().toLowerCase()));
+  const quizIds = new Set(target.quiz.map((q) => q.id));
+  const mergedQuiz = [...target.quiz];
+  for (const q of source.quiz) {
+    const key = q.prompt.trim().toLowerCase();
+    if (key && !quizPrompts.has(key)) {
+      quizPrompts.add(key);
+      let nextId = q.id;
+      while (quizIds.has(nextId)) {
+        nextId = `${q.id}-m`;
+      }
+      quizIds.add(nextId);
+      mergedQuiz.push({
+        ...q,
+        id: nextId,
+        conceptId: remapConceptId(q.conceptId),
+      });
+    }
+  }
+
+  // Merge sourceFiles (deduplicated by fileId)
+  const fileIds = new Set((target.sourceFiles ?? []).map((f) => f.fileId));
+  const mergedSourceFiles = [...(target.sourceFiles ?? [])];
+  for (const sf of source.sourceFiles ?? []) {
+    if (!fileIds.has(sf.fileId)) {
+      fileIds.add(sf.fileId);
+      mergedSourceFiles.push(sf);
+    }
+  }
+
+  const updatedTarget: StudyDeck = {
+    ...target,
+    title: mergedTitle?.trim() || target.title,
+    updatedAt: new Date().toISOString().slice(0, 10),
+    sourceSummary:
+      target.sourceSummary === source.sourceSummary
+        ? target.sourceSummary
+        : `${target.sourceSummary} Merged with "${source.title}".`,
+    sourceFiles: mergedSourceFiles.length > 0 ? mergedSourceFiles : undefined,
+    flashcards: mergedFlashcards,
+    quiz: mergedQuiz,
+    concepts: mergedConcepts,
+    edges: mergedEdges,
+  };
+
+  const nextDecks = decks
+    .filter((d) => d.id !== sourceSubdeckId)
+    .map((d) => {
+      if (d.id === targetSubdeckId) return updatedTarget;
+      if (d.parentDeckId === sourceSubdeckId) {
+        return {
+          ...d,
+          parentDeckId: targetSubdeckId,
+          folderId: target.folderId ?? d.folderId ?? null,
+        };
+      }
+      return d;
+    });
+
+  return { decks: nextDecks, mergedDeckId: targetSubdeckId };
+}
+
+/**
+ * Copies or moves a single flashcard from `sourceDeckId` to `targetDeckId`.
+ * Preserves referenced `sourceFiles` metadata so clickable citations continue to work in the destination deck.
+ */
+export function transferFlashcardBetweenDecks(
+  decks: StudyDeck[],
+  sourceDeckId: string,
+  cardId: string,
+  targetDeckId: string,
+  mode: 'copy' | 'move'
+): StudyDeck[] {
+  if (sourceDeckId === targetDeckId) return decks;
+  const sourceDeck = decks.find((d) => d.id === sourceDeckId);
+  const targetDeck = decks.find((d) => d.id === targetDeckId);
+  if (!sourceDeck || !targetDeck) return decks;
+
+  const card = sourceDeck.flashcards.find((fc) => fc.id === cardId);
+  if (!card) return decks;
+
+  const targetConceptIds = new Set(targetDeck.concepts.map((c) => c.id));
+  const resolvedConceptId = targetConceptIds.has(card.conceptId)
+    ? card.conceptId
+    : targetDeck.concepts[0]?.id ?? card.conceptId;
+
+  const targetCardIds = new Set(targetDeck.flashcards.map((fc) => fc.id));
+  const nextCardId =
+    mode === 'copy' || targetCardIds.has(card.id)
+      ? `${targetDeck.id}-fc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+      : card.id;
+
+  const transferredCard = {
+    ...card,
+    id: nextCardId,
+    conceptId: resolvedConceptId,
+  };
+
+  // Preserve referenced source file ref in destination deck if needed
+  const referencedFile = card.source?.fileId
+    ? sourceDeck.sourceFiles?.find((f) => f.fileId === card.source?.fileId)
+    : undefined;
+
+  const today = new Date().toISOString().slice(0, 10);
+
+  return decks.map((d) => {
+    if (d.id === sourceDeckId && mode === 'move') {
+      return {
+        ...d,
+        updatedAt: today,
+        flashcards: d.flashcards.filter((fc) => fc.id !== cardId),
+      };
+    }
+    if (d.id === targetDeckId) {
+      const existingFiles = d.sourceFiles ?? [];
+      const nextSourceFiles =
+        referencedFile && !existingFiles.some((f) => f.fileId === referencedFile.fileId)
+          ? [...existingFiles, referencedFile]
+          : d.sourceFiles;
+      return {
+        ...d,
+        updatedAt: today,
+        sourceFiles: nextSourceFiles,
+        flashcards: [...d.flashcards, transferredCard],
+      };
+    }
+    return d;
+  });
+}

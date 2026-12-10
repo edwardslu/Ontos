@@ -10,9 +10,19 @@ import {
   type RawSourceCitationInput,
 } from './sourceCitations.ts';
 
-export const MAX_FLASHCARDS = 100;
+export const DEFAULT_SOFT_FLASHCARD_LIMIT = 100;
+export const MAX_FLASHCARDS = DEFAULT_SOFT_FLASHCARD_LIMIT;
 export const MAX_QUIZ_QUESTIONS = 100;
 export const MAX_SOURCE_CHARS = 250_000;
+
+export interface ExistingDeckCoverage {
+  coveredTopics: string[];
+  existingFlashcardPrompts: string[];
+  existingQuizPrompts: string[];
+  existingSourceFiles: string[];
+  existingCardCount: number;
+  existingQuizCount: number;
+}
 
 export interface BatchPlan {
   batchIndex: number;
@@ -82,15 +92,19 @@ export function planLocalBatches(totalItems: number, maxBatchSize = 12): BatchPl
 }
 
 /**
- * Plans multi-batch generation steps for up to 100 flashcards + 100 quiz questions.
- * Keeps every request within a reliable JSON schema size (10-15 locally, 15-20 on cloud).
+ * Plans multi-batch generation steps for up to 100 flashcards (or unlimited when `allowExtendedFlashcards` is enabled)
+ * plus up to 100 quiz questions. Keeps every request within a reliable JSON schema size (10-15 locally, 15-20 on cloud).
  */
 export function planGenerationBatches(
   totalCards: number,
   totalQuiz: number,
-  maxItemsPerBatch = 15
+  maxItemsPerBatch = 15,
+  allowExtendedFlashcards = false
 ): GenerationBatchStep[] {
-  let remainingCards = Math.min(MAX_FLASHCARDS, Math.max(0, Math.floor(totalCards)));
+  const safeTotalCards = Math.max(0, Math.floor(totalCards));
+  let remainingCards = allowExtendedFlashcards
+    ? safeTotalCards
+    : Math.min(MAX_FLASHCARDS, safeTotalCards);
   let remainingQuiz = Math.min(MAX_QUIZ_QUESTIONS, Math.max(0, Math.floor(totalQuiz)));
   const batchCap = Math.min(25, Math.max(5, Math.floor(maxItemsPerBatch)));
 
@@ -363,7 +377,8 @@ export function validateDeckGenerationInput(
   title: string,
   notes: string,
   cardCount = 10,
-  quizCount = 10
+  quizCount = 10,
+  allowExtendedFlashcards = false
 ): string | null {
   if (!title.trim()) {
     return 'Enter a deck title before generating study material.';
@@ -377,8 +392,12 @@ export function validateDeckGenerationInput(
   if (notes.length > MAX_SOURCE_CHARS) {
     return `Source material exceeds the ${MAX_SOURCE_CHARS.toLocaleString()}-character limit. Remove extra pages or split into two decks.`;
   }
-  if (!Number.isFinite(cardCount) || cardCount < 0 || cardCount > MAX_FLASHCARDS) {
-    return `Flashcards must be between 0 and ${MAX_FLASHCARDS}.`;
+  if (
+    !Number.isFinite(cardCount) ||
+    cardCount < 0 ||
+    (!allowExtendedFlashcards && cardCount > MAX_FLASHCARDS)
+  ) {
+    return `Flashcards must be between 0 and ${MAX_FLASHCARDS} (or enable "Unlock >100 flashcards").`;
   }
   if (!Number.isFinite(quizCount) || quizCount < 0 || quizCount > MAX_QUIZ_QUESTIONS) {
     return `Quiz questions must be between 0 and ${MAX_QUIZ_QUESTIONS}.`;
@@ -459,5 +478,195 @@ export function normalizeGeneratedDeck(
     quiz,
     concepts,
     edges,
+  };
+}
+
+/**
+ * Extracts a compact, token-budgeted summary of topics, flashcards, quiz prompts, and source files
+ * already present in an existing deck so the LLM can generate non-redundant breadth & depth
+ * when new files are added.
+ */
+export function buildExistingCoverageContext(deck: StudyDeck): ExistingDeckCoverage {
+  const coveredTopics = deck.concepts
+    .slice(0, 30)
+    .map((c) => `${c.label}${c.summary ? `: ${c.summary.slice(0, 90)}` : ''}`);
+
+  const existingFlashcardPrompts = deck.flashcards
+    .map((fc) => fc.front.trim())
+    .filter(Boolean)
+    .slice(0, 120);
+
+  const existingQuizPrompts = deck.quiz
+    .map((q) => q.prompt.trim())
+    .filter(Boolean)
+    .slice(0, 80);
+
+  const existingSourceFiles = (deck.sourceFiles ?? []).map((f) => f.fileName);
+
+  return {
+    coveredTopics,
+    existingFlashcardPrompts,
+    existingQuizPrompts,
+    existingSourceFiles,
+    existingCardCount: deck.flashcards.length,
+    existingQuizCount: deck.quiz.length,
+  };
+}
+
+/**
+ * Appends newly generated non-redundant flashcards, quiz questions, concepts, edges, and source files
+ * onto an existing deck without overwriting prior spaced-repetition progress.
+ */
+export function appendGeneratedContentToDeck(
+  existingDeck: StudyDeck,
+  raw: RawGeneratedDeckPayload,
+  generatedBy: string,
+  newSourceFiles: DeckSourceFileRef[] = []
+): {
+  updatedDeck: StudyDeck;
+  addedCards: number;
+  addedQuiz: number;
+  addedConcepts: number;
+} {
+  // Merge sourceFiles (deduplicated by fileId)
+  const existingFileIds = new Set((existingDeck.sourceFiles ?? []).map((f) => f.fileId));
+  const mergedSourceFiles: DeckSourceFileRef[] = [...(existingDeck.sourceFiles ?? [])];
+  for (const sf of newSourceFiles) {
+    if (!existingFileIds.has(sf.fileId)) {
+      existingFileIds.add(sf.fileId);
+      mergedSourceFiles.push(sf);
+    }
+  }
+
+  // Merge concepts without colliding IDs or duplicate labels
+  const existingConceptIds = new Set(existingDeck.concepts.map((c) => c.id));
+  const existingConceptLabels = new Map(
+    existingDeck.concepts.map((c) => [c.label.trim().toLowerCase(), c.id])
+  );
+  const conceptIdMap = new Map<string, string>();
+  const mergedConcepts = [...existingDeck.concepts];
+  let addedConcepts = 0;
+
+  for (const [idx, c] of (raw.concepts ?? []).entries()) {
+    const rawId = c.id || `c_exp_${idx + 1}`;
+    const labelKey = (c.label || '').trim().toLowerCase();
+    if (labelKey && existingConceptLabels.has(labelKey)) {
+      conceptIdMap.set(rawId, existingConceptLabels.get(labelKey)!);
+      continue;
+    }
+    let nextId = rawId;
+    let suffix = 1;
+    while (existingConceptIds.has(nextId)) {
+      nextId = `${rawId}_e${suffix++}`;
+    }
+    existingConceptIds.add(nextId);
+    if (labelKey) existingConceptLabels.set(labelKey, nextId);
+    conceptIdMap.set(rawId, nextId);
+    const tier = typeof c.tier === 'number' ? Math.max(0, Math.min(3, c.tier)) : Math.floor(idx / 2);
+    const col = mergedConcepts.filter((mc) => mc.tier === tier).length;
+    mergedConcepts.push({
+      id: nextId,
+      label: c.label || `Topic ${mergedConcepts.length + 1}`,
+      summary: c.summary || 'Expanded concept from newly added study files.',
+      tier,
+      x: 110 + col * 210,
+      y: 75 + tier * 115,
+    });
+    addedConcepts += 1;
+  }
+
+  const fallbackConceptId = mergedConcepts[0]?.id ?? 'c1';
+  const resolveConceptId = (rawId?: string) => {
+    if (!rawId) return fallbackConceptId;
+    const mapped = conceptIdMap.get(rawId);
+    if (mapped && existingConceptIds.has(mapped)) return mapped;
+    if (existingConceptIds.has(rawId)) return rawId;
+    return fallbackConceptId;
+  };
+
+  // Merge edges
+  const existingEdgeKeys = new Set(
+    existingDeck.edges.map((e) => `${e.from}->${e.to}:${e.relation}`)
+  );
+  const mergedEdges = [...existingDeck.edges];
+  for (const e of raw.edges ?? []) {
+    const from = resolveConceptId(e.from);
+    const to = resolveConceptId(e.to);
+    const key = `${from}->${to}:${e.relation}`;
+    if (from !== to && !existingEdgeKeys.has(key)) {
+      existingEdgeKeys.add(key);
+      mergedEdges.push({ from, to, relation: e.relation });
+    }
+  }
+
+  // Append deduplicated flashcards
+  const stamp = Date.now();
+  const seenFronts = new Set(
+    existingDeck.flashcards.map((fc) => fc.front.trim().toLowerCase())
+  );
+  const appendedFlashcards: Flashcard[] = [];
+  for (const [idx, fc] of (raw.flashcards ?? []).entries()) {
+    const key = fc.front.trim().toLowerCase();
+    if (!key || seenFronts.has(key)) continue;
+    seenFronts.add(key);
+    appendedFlashcards.push({
+      id: `${existingDeck.id}-fc-exp-${stamp}-${idx + 1}`,
+      front: fc.front.trim(),
+      back: fc.back.trim(),
+      conceptId: resolveConceptId(fc.conceptId),
+      easeFactor: 2.5,
+      intervalDays: 0,
+      repetitions: 0,
+      source: resolveItemCitation(fc.source, mergedSourceFiles),
+    });
+  }
+
+  // Append deduplicated quiz items
+  const seenQuizPrompts = new Set(
+    existingDeck.quiz.map((q) => q.prompt.trim().toLowerCase())
+  );
+  const appendedQuiz: QuizQuestion[] = [];
+  for (const [idx, q] of (raw.quiz ?? []).entries()) {
+    const key = q.prompt.trim().toLowerCase();
+    if (!key || seenQuizPrompts.has(key)) continue;
+    seenQuizPrompts.add(key);
+    const isMcq = q.type !== 'free-response' && Array.isArray(q.options) && q.options.length >= 2;
+    appendedQuiz.push({
+      id: `${existingDeck.id}-q-exp-${stamp}-${idx + 1}`,
+      type: isMcq ? 'mcq' : 'free-response',
+      prompt: q.prompt.trim(),
+      options: isMcq ? q.options : undefined,
+      correctIndex: isMcq
+        ? Math.min(Math.max(0, q.correctIndex ?? 0), (q.options?.length ?? 1) - 1)
+        : undefined,
+      rubric: !isMcq ? q.rubric || q.explanation : undefined,
+      explanation: q.explanation,
+      conceptId: resolveConceptId(q.conceptId),
+      source: resolveItemCitation(q.source, mergedSourceFiles),
+    });
+  }
+
+  const nextSummary =
+    newSourceFiles.length > 0
+      ? `${existingDeck.sourceSummary} Expanded with ${newSourceFiles.map((f) => f.fileName).join(', ')}.`
+      : raw.sourceSummary?.trim()
+        ? `${existingDeck.sourceSummary} ${raw.sourceSummary.trim()}`
+        : existingDeck.sourceSummary;
+
+  return {
+    updatedDeck: {
+      ...existingDeck,
+      updatedAt: new Date().toISOString().slice(0, 10),
+      sourceSummary: nextSummary,
+      generatedBy: generatedBy || existingDeck.generatedBy,
+      sourceFiles: mergedSourceFiles.length > 0 ? mergedSourceFiles : undefined,
+      flashcards: [...existingDeck.flashcards, ...appendedFlashcards],
+      quiz: [...existingDeck.quiz, ...appendedQuiz],
+      concepts: mergedConcepts,
+      edges: mergedEdges,
+    },
+    addedCards: appendedFlashcards.length,
+    addedQuiz: appendedQuiz.length,
+    addedConcepts,
   };
 }

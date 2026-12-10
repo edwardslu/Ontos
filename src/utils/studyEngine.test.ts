@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  appendGeneratedContentToDeck,
   applySpacedRepetition,
+  buildExistingCoverageContext,
   calculateDeckMastery,
   mergeGeneratedPayloads,
   parseOllamaPullChunk,
@@ -165,4 +167,80 @@ test('scoreLocalFreeResponse calculates rubric term coverage', () => {
   );
   assert.ok(res.scorePct >= 60);
   assert.ok(res.matchedTerms.includes('leader'));
+});
+
+test('planGenerationBatches and validateDeckGenerationInput support >100 flashcards when unlocked', () => {
+  const validNotes =
+    'Comprehensive systems programming lecture notes covering processes, signals, scheduling, virtual memory, and file systems.';
+
+  // Locked by default at 100
+  assert.ok(validateDeckGenerationInput('OS Final', validNotes, 140, 20, false) !== null);
+  const clamped = planGenerationBatches(140, 0, 20, false);
+  assert.equal(clamped.reduce((sum, s) => sum + s.cardCount, 0), 100);
+
+  // Unlocked allows >100 flashcards across clean batches
+  assert.equal(validateDeckGenerationInput('OS Final', validNotes, 140, 20, true), null);
+  const extended = planGenerationBatches(140, 20, 20, true);
+  assert.equal(extended.reduce((sum, s) => sum + s.cardCount, 0), 140);
+  assert.equal(extended.reduce((sum, s) => sum + s.quizCount, 0), 20);
+  assert.equal(extended.length, 8);
+});
+
+test('buildExistingCoverageContext and appendGeneratedContentToDeck expand decks without redundancy or SRS loss', () => {
+  const existingDeck: StudyDeck = {
+    id: 'd-os',
+    title: 'Operating Systems',
+    subject: 'CS',
+    updatedAt: '2026-12-01',
+    sourceSummary: 'Lecture 1',
+    generatedBy: 'Gemini',
+    sourceFiles: [
+      { fileId: 'f1', fileName: 'lec1.pdf', format: 'PDF', mimeType: 'application/pdf', unitLabel: 'pages', unitCount: 10 },
+    ],
+    concepts: [{ id: 'c1', label: 'Processes', summary: 'Fork and exec', tier: 0, x: 110, y: 75 }],
+    edges: [],
+    flashcards: [
+      { id: 'fc-1', front: 'What does fork() do?', back: 'Clones process', conceptId: 'c1', easeFactor: 2.6, intervalDays: 6, repetitions: 2 },
+    ],
+    quiz: [
+      { id: 'q-1', type: 'mcq', prompt: 'Which syscall creates a child process?', options: ['fork', 'open'], correctIndex: 0, explanation: 'fork', conceptId: 'c1' },
+    ],
+  };
+
+  const coverage = buildExistingCoverageContext(existingDeck);
+  assert.equal(coverage.existingCardCount, 1);
+  assert.deepEqual(coverage.existingSourceFiles, ['lec1.pdf']);
+  assert.ok(coverage.coveredTopics[0].includes('Processes'));
+
+  const { updatedDeck, addedCards, addedQuiz, addedConcepts } = appendGeneratedContentToDeck(
+    existingDeck,
+    {
+      concepts: [
+        { id: 'c1', label: 'Processes', summary: 'Duplicate label', tier: 0 },
+        { id: 'c2', label: 'Virtual Memory', summary: 'Paging and TLB', tier: 1 },
+      ],
+      edges: [{ from: 'c1', to: 'c2', relation: 'uses' }],
+      flashcards: [
+        { front: 'What does fork() do?', back: 'Duplicate ignored', conceptId: 'c1' },
+        { front: 'What is a TLB?', back: 'Translation Lookaside Buffer caches page table entries.', conceptId: 'c2' },
+      ],
+      quiz: [
+        { type: 'mcq', prompt: 'Which syscall creates a child process?', options: ['fork', 'exec'], correctIndex: 0, explanation: 'dup', conceptId: 'c1' },
+        { type: 'mcq', prompt: 'What happens on a TLB miss?', options: ['Page table walk', 'Reboot'], correctIndex: 0, explanation: 'Walks page table.', conceptId: 'c2' },
+      ],
+    },
+    'Gemini 4 Hydrogen',
+    [{ fileId: 'f2', fileName: 'lec2-vm.pdf', format: 'PDF', mimeType: 'application/pdf', unitLabel: 'pages', unitCount: 14 }]
+  );
+
+  assert.equal(addedCards, 1);
+  assert.equal(addedQuiz, 1);
+  assert.equal(addedConcepts, 1);
+  assert.equal(updatedDeck.flashcards.length, 2);
+  // Original SRS progress preserved
+  assert.equal(updatedDeck.flashcards[0].repetitions, 2);
+  assert.equal(updatedDeck.flashcards[0].intervalDays, 6);
+  assert.equal(updatedDeck.quiz.length, 2);
+  assert.equal(updatedDeck.concepts.length, 2);
+  assert.equal(updatedDeck.sourceFiles?.length, 2);
 });
